@@ -720,7 +720,7 @@ end
 -- ---------- V11: che du lieu nhay cam khi XUAT (heuristic) ----------
 V11.redactExport=true
 local function rkey(k) return (k:gsub("%a",function(ch) return "["..ch:upper()..ch:lower().."]" end)) end
-local REDACT_KEYS={"password","passwd","token","secret","apikey","api_key","authorization","cookie","sessionid","accesskey"}
+local REDACT_KEYS={"password","passwd","token","secret","apikey","api_key","authorization","cookie","sessionid","accesskey","phonenumber","ipaddress","deviceid","discordid","hwid","gamertag"}
 function V11.redactText(text)
     text=tostring(text or "")
     local counts,total={}, 0
@@ -17622,25 +17622,26 @@ return B
 end)()
 
 
--- ---------- 20) GAMEPLAY INSIGHTS V2 (tich hop tron bo V11 + Addon V2 + World Position Sampler) ----------
+-- ---------- 20) GAMEPLAY INSIGHTS V3 (tich hop tron bo V11 + Addon V3 + World Position Sampler) ----------
 -- Chay tu dong cung FULL SCAN / EXPORT. Khong can chay file roi.
--- Gom 15 module phan tich + Summary (buildTimeMs):
+-- Gom 16 module phan tich + Data Quality Gate V2 (PASS/FAIL) + Stability Log + Summary (buildTimeMs + memDeltaKB):
 --   1. Gameplay_Lifecycle (+ Action Chains <= 2.5s)
 --   2. Inventory_Intelligence
 --   3. Equipment_Intelligence
 --   4. Shop_Intelligence
 --   5. Minigame_Intelligence
---   6. Success_Verification (+ Uncertainty Propagation: ha cap DISPUTED_/LOW_CONFIDENCE_)
+--   6. Success_Verification (+ Uncertainty Propagation da sua loi: ap dung doc lap ca DISPUTED_ va LOW_CONFIDENCE_)
 --   7. Rarity_Intelligence
 --   8. Progression_Graph (cap remote)
 --   9. Missing_Evidence (ket hop uncalled that tu V11)
---  10. Data_Quality_Gate (0-100)
---  11. World_Interaction_Map (ghep tu V7.posSampler cung moc os.clock() voi V11)
---  12. False_Pos_Neg_Audit (doi chieu Function_Verification vs Contradiction + Action_Lifecycle)
---  13. Transaction_Integrity (phat hien economy remote goi >=3 lan nhung khong doi state)
---  14. Report_Consistency (doi chieu cheo Dossier / Semantic / Heatmap)
---  15. Evidence_Schema_Validator (kiem tra schema RUM_V11_* va tinh dong nhat phien ban)
---  16. Insight_Summary (muc luc + buildTimeMs tung module)
+--  10. World_Interaction_Map (ghep tu V7.posSampler cung moc os.clock() voi V11)
+--  11. False_Pos_Neg_Audit (doi chieu Function_Verification vs Contradiction + Action_Lifecycle)
+--  12. Transaction_Integrity (phat hien economy remote goi >=3 lan nhung khong doi state)
+--  13. Report_Consistency (doi chieu cheo Dossier / Semantic / Heatmap / Verifier / Confidence)
+--  14. Evidence_Schema_Validator (+ Structure Checks kiem tra truong bat buoc va kieu du lieu)
+--  15. Business_Rule_Verification (tuy chon, doc Business_Rules.json neu nguoi dung tu khai bao)
+--  16. Data_Quality_Gate_V2 (tong hop PASS/FAIL + blockers + warnings + baseScore)
+--  + Stability_Log (noi tiep hieu nang/bo nho + placeId/placeVersion) & Summary
 do
     local function med(t)
         if #t==0 then return nil end
@@ -17673,9 +17674,11 @@ do
         local posSamples=ctx.posSamples or {}
         local posInterval=tonumber(ctx.posInterval) or 2
 
-        -- Doc tuy chon Semantic_Aliases.json (neu nguoi dung tao de ghi de phan loai ten remote)
-        local aliases=RUM.Storage.readJson(RUM.Storage.exportPath("Semantic_Aliases.json"),256*1024)
+        -- Doc tuy chon Semantic_Aliases.json & Business_Rules.json
+        local aliases=ctx.aliases or RUM.Storage.readJson(RUM.Storage.exportPath("Semantic_Aliases.json"),256*1024)
             or RUM.Storage.readJson("Semantic_Aliases.json",256*1024)
+        local businessRules=ctx.businessRules or RUM.Storage.readJson(RUM.Storage.exportPath("Business_Rules.json"),256*1024)
+            or RUM.Storage.readJson("Business_Rules.json",256*1024)
 
         local cardByRemote={}
         for _,card in ipairs(type(dossier)=="table" and type(dossier.cards)=="table" and dossier.cards or {}) do
@@ -17693,11 +17696,16 @@ do
             return e and e.category or "unknown"
         end
 
-        local perf={}
+        local perf,memKB={}, {}
         local function timed(name,fn)
+            local gcOk,m0=pcall(collectgarbage,"count")
             local t0=os.clock()
             local ok,res=pcall(fn)
             perf[name]=r2((os.clock()-t0)*1000)
+            if gcOk and type(m0)=="number" then
+                local _,m1=pcall(collectgarbage,"count")
+                if type(m1)=="number" then memKB[name]=r2(m1-m0) end
+            end
             if ok and type(res)=="table" then return res end
             return {status="ERROR",error=tostring(res):sub(1,120)}
         end
@@ -17785,7 +17793,7 @@ do
                 local card=cardByRemote[rm]
                 local hitStat=false
                 if card and type(card.stateKeysChanged)=="table" then
-                    for _,k in ipairs(card.stateKeysChanged) do if tostring(k.name or k):lower():find("equip") then hitStat=true;break end end
+                    for _,k in ipairs(card.stateKeysChanged) do if tostring(type(k)=="table" and k.name or k):lower():find("equip") then hitStat=true;break end end
                 end
                 if isEq or hitStat then
                     rows[#rows+1]={remote=rm,semanticCategory=semCat(rm),calls=card and card.calls,
@@ -17845,7 +17853,7 @@ do
             return {schema="RUM_INSIGHT_MINIGAME_V1",candidateKeys=cands,sampleSequence=seq}
         end)
 
-        -- Chung cho #6 va #12: thong ke lifecycle + mau thuan + confidence
+        -- Chung cho #6 va #11: thong ke lifecycle + mau thuan + confidence
         local lcByR={}
         if type(lifecycle)=="table" and type(lifecycle.lifecycles)=="table" then
             for _,e in ipairs(lifecycle.lifecycles) do
@@ -17871,28 +17879,32 @@ do
             end
         end
 
-        -- 6) Upgraded Success Verification (+ Uncertainty Propagation)
+        -- 6) Upgraded Success Verification (+ Uncertainty Propagation: 2 dieu kien ha cap doc lap)
         local successVer=timed("successVerification",function()
-            if type(verifier)~="table" or type(verifier.functions)~="table" then return {status="NO_DATA"} end
+            local vlist=type(verifier)=="table" and (verifier.functions or verifier.remotes)
+            if type(vlist)~="table" then return {status="NO_DATA"} end
             local rows={}
-            for _,v in ipairs(verifier.functions) do
+            for _,v in ipairs(vlist) do
+                local orig=v.verdict or v.status
                 local lc=lcByR[v.remote]
                 local tier
                 if lc and lc.total>=10 and lc.completed/lc.total>=0.8 then tier="VERIFIED_HIGH_SAMPLE"
-                elseif v.verdict=="VERIFIED_WORKING" and lc and lc.total>=3 then tier="VERIFIED_LOW_SAMPLE"
-                elseif v.verdict=="VERIFIED_WORKING" then tier="VERIFIED_NO_LIFECYCLE_CROSSCHECK"
-                else tier=v.verdict or "UNVERIFIED" end
-                local down=nil
-                if contraSet[v.remote] and tier:find("^VERIFIED") then
+                elseif orig=="VERIFIED_WORKING" and lc and lc.total>=3 then tier="VERIFIED_LOW_SAMPLE"
+                elseif orig=="VERIFIED_WORKING" then tier="VERIFIED_NO_LIFECYCLE_CROSSCHECK"
+                else tier=orig or "UNVERIFIED" end
+                local wasVerified=tier:find("^VERIFIED")~=nil
+                local down,prefixes=nil,{}
+                if wasVerified and contraSet[v.remote] then
                     down="Có mâu thuẫn trong Contradiction_Report -> hạ cấp"
-                    tier="DISPUTED_"..tier
+                    prefixes[#prefixes+1]="DISPUTED"
                 end
                 local cs=confScoreByR[v.remote]
-                if type(cs)=="number" and cs<40 and tier:find("^VERIFIED") then
+                if wasVerified and type(cs)=="number" and cs<40 then
                     down=(down and (down.."; ") or "").."Confidence_Report chấm điểm thấp (<40) -> hạ cấp"
-                    tier="LOW_CONFIDENCE_"..tier
+                    prefixes[#prefixes+1]="LOW_CONFIDENCE"
                 end
-                rows[#rows+1]={remote=v.remote,originalVerdict=v.verdict,lifecycleSamples=lc and lc.total or 0,
+                for i=#prefixes,1,-1 do tier=prefixes[i].."_"..tier end
+                rows[#rows+1]={remote=v.remote,originalVerdict=orig,lifecycleSamples=lc and lc.total or 0,
                     upgradedTier=tier,confidenceScore=cs,downgradeReason=down}
             end
             return {schema="RUM_INSIGHT_SUCCESS_VERIFICATION_V1",remotes=rows}
@@ -17956,26 +17968,7 @@ do
                 neverCalledRemotesCount=#uncalled,neverCalledRemotes=cap(uncalled,150)}
         end)
 
-        -- 10) Data Quality Gate Report (0-100 ngay trong luc xuat)
-        local qualityGate=timed("dataQualityGate",function()
-            local score,reasons=100,{}
-            if type(dataIntegrity)=="table" then
-                if dataIntegrity.verdict=="SIGNIFICANT_RAW_LOSS" then score=score-50;reasons[#reasons+1]="Data_Integrity: SIGNIFICANT_RAW_LOSS"
-                elseif dataIntegrity.verdict=="MINOR_RAW_LOSS" then score=score-15;reasons[#reasons+1]="Data_Integrity: MINOR_RAW_LOSS"
-                elseif dataIntegrity.verdict=="SUMMARY_ONLY_INCOMPLETE" then score=score-25;reasons[#reasons+1]="Data_Integrity: SUMMARY_ONLY_INCOMPLETE" end
-            end
-            if type(dossier)=="table" and (dossier.omittedRemotes or 0)>0 then
-                score=score-5;reasons[#reasons+1]="Remote_Dossier bỏ qua "..tostring(dossier.omittedRemotes).." remote"
-            end
-            if #analysisErrors>0 then
-                score=score-math.min(30,5*#analysisErrors);reasons[#reasons+1]=("Có %d lỗi phân tích phụ"):format(#analysisErrors)
-            end
-            score=math.max(0,score)
-            local verdict=score>=85 and "GOOD" or (score>=60 and "ACCEPTABLE_WITH_GAPS" or "POOR_REVIEW_BEFORE_USE")
-            return {schema="RUM_INSIGHT_DATA_QUALITY_V1",score=score,verdict=verdict,reasons=reasons}
-        end)
-
-        -- 11) World Interaction Map (tu V7.posSampler tich hop, khop chinh xac theo os.clock())
+        -- 10) World Interaction Map (tu V7.posSampler tich hop, khop chinh xac theo os.clock())
         local worldMap=timed("worldInteractionMap",function()
             if type(posSamples)~="table" or #posSamples==0 then
                 return {status="NO_DATA",note="Chưa có mẫu vị trí nhân vật (cần chạy FULL SCAN hoặc REC)."}
@@ -18035,30 +18028,32 @@ do
             return {schema="RUM_INSIGHT_WORLD_INTERACTION_MAP_V1",cellSizeStuds=CELL,cells=cap(cellList,250),
                 totalDistanceTraveled=r2(totalDist),boundingBox={minX=r2(minX),maxX=r2(maxX),minZ=r2(minZ),maxZ=r2(maxZ)},
                 sampleCount=#posSamples,matchedCalls=matched,unmatchedCalls=unmatched,
-                note="Vị trí nhân vật tự động ghi bởi V11 (mỗi "..posInterval.."s) và ghép trực tiếp theo os.clock() (chính xác hơn os.time())."}
+                note="Vị trí nhân vật tự động ghi bởi V11 (mỗi "..posInterval.."s) và ghép trực tiếp theo os.clock()."}
         end)
 
-        -- 12) False Positive / False Negative Audit
+        -- 11) False Positive / False Negative Audit
         local fpFnAudit=timed("falsePosNegAudit",function()
             local fp,fn={}, {}
-            if type(verifier)=="table" and type(verifier.functions)=="table" then
-                for _,v in ipairs(verifier.functions) do
+            local vlist=type(verifier)=="table" and (verifier.functions or verifier.remotes)
+            if type(vlist)=="table" then
+                for _,v in ipairs(vlist) do
+                    local orig=v.verdict or v.status
                     local lc=lcByR[v.remote]
-                    if v.verdict=="VERIFIED_WORKING" and contraSet[v.remote] then
+                    if orig=="VERIFIED_WORKING" and contraSet[v.remote] then
                         fp[#fp+1]={remote=v.remote,reason="Đánh dấu VERIFIED_WORKING nhưng có mâu thuẫn trong Contradiction_Report."}
                     end
-                    if v.verdict=="VERIFIED_WORKING" and lc and lc.total>=5 and (lc.failed/lc.total)>0.5 then
+                    if orig=="VERIFIED_WORKING" and lc and lc.total>=5 and (lc.failed/lc.total)>0.5 then
                         fp[#fp+1]={remote=v.remote,reason=("Đánh dấu VERIFIED_WORKING nhưng %d/%d lần Action_Lifecycle thất bại."):format(lc.failed,lc.total)}
                     end
-                    if (v.verdict=="INSUFFICIENT_SAMPLES" or v.verdict=="VERIFIED_FAILING" or v.verdict=="UNVERIFIED") and lc and lc.total>=8 and (lc.completed/lc.total)>=0.85 and not contraSet[v.remote] then
-                        fn[#fn+1]={remote=v.remote,reason=("Đánh dấu '%s' nhưng %d/%d lần Action_Lifecycle hoàn tất OK và không mâu thuẫn."):format(tostring(v.verdict),lc.completed,lc.total)}
+                    if (orig=="INSUFFICIENT_SAMPLES" or orig=="VERIFIED_FAILING" or orig=="UNVERIFIED" or orig=="NOT_WORKING") and lc and lc.total>=8 and (lc.completed/lc.total)>=0.85 and not contraSet[v.remote] then
+                        fn[#fn+1]={remote=v.remote,reason=("Đánh dấu '%s' nhưng %d/%d lần Action_Lifecycle hoàn tất OK và không mâu thuẫn."):format(tostring(orig),lc.completed,lc.total)}
                     end
                 end
             end
             return {schema="RUM_INSIGHT_FALSE_POS_NEG_AUDIT_V1",falsePositiveCandidates=fp,falseNegativeCandidates=fn}
         end)
 
-        -- 13) Transaction Integrity (remote economy goi >=3 lan nhung co lan khong doi state)
+        -- 12) Transaction Integrity (remote economy goi >=3 lan nhung co lan khong doi state)
         local txIntegrity=timed("transactionIntegrity",function()
             local byEcon={}
             for _,c in ipairs(calls) do
@@ -18080,7 +18075,7 @@ do
             return {schema="RUM_INSIGHT_TRANSACTION_INTEGRITY_V1",flaggedRemotes=flagged,totalFlagged=#flagged}
         end)
 
-        -- 14) Report Consistency Validator
+        -- 13) Report Consistency Validator (mo rong kiem tra cheo Verifier & Confidence)
         local consistency=timed("reportConsistency",function()
             local issues={}
             local dossierCount=type(dossier)=="table" and type(dossier.cards)=="table" and #dossier.cards or nil
@@ -18099,19 +18094,32 @@ do
             if hmTotal>0 and dossierCount and hmTotal<dossierCount*0.5 then
                 issues[#issues+1]=("Tổng Coverage_Heatmap (%d) nhỏ hơn nhiều so với Remote_Dossier (%d)."):format(hmTotal,dossierCount)
             end
-            return {schema="RUM_INSIGHT_REPORT_CONSISTENCY_V1",issues=issues,dossierRemoteCount=dossierCount,semanticRemoteCount=semCount,heatmapTotalCount=hmTotal}
+            local vlist=type(verifier)=="table" and (verifier.functions or verifier.remotes)
+            local verCount=type(vlist)=="table" and #vlist or nil
+            if verCount and dossierCount and verCount>dossierCount then
+                issues[#issues+1]=("Function_Verification (%d) nhiều hơn Remote_Dossier (%d)."):format(verCount,dossierCount)
+            end
+            local confCount=type(confidence)=="table" and type(confidence.remotes)=="table" and #confidence.remotes or nil
+            if confCount and dossierCount then
+                local diff=math.abs(confCount-dossierCount)
+                if diff>math.max(3,0.25*math.max(confCount,dossierCount)) then
+                    issues[#issues+1]=("Confidence_Report (%d) lệch Remote_Dossier (%d)."):format(confCount,dossierCount)
+                end
+            end
+            return {schema="RUM_INSIGHT_REPORT_CONSISTENCY_V1",issues=issues,dossierRemoteCount=dossierCount,
+                semanticRemoteCount=semCount,heatmapTotalCount=hmTotal,verifierRemoteCount=verCount,confidenceRemoteCount=confCount}
         end)
 
-        -- 15) Evidence Schema Validator + Version Compatibility
+        -- 14) Evidence Schema Validator + Structure Checks + Version Compatibility
         local schemaVal=timed("evidenceSchemaValidator",function()
             local checks={
-                {name="Semantic_Map",data=semantic,prefix="RUM_V11_SEMANTIC_MAP"},
-                {name="Action_Lifecycle",data=lifecycle,prefix="RUM_V11_ACTION_LIFECYCLE"},
-                {name="Remote_Dossier",data=dossier,prefix="RUM_V11_REMOTE_DOSSIER"},
-                {name="Coverage_Heatmap",data=heatmap,prefix="RUM_V11_COVERAGE_HEATMAP"},
-                {name="Contradiction_Report",data=contradictions,prefix="RUM_V11_CONTRADICTION"},
-                {name="Data_Integrity",data=dataIntegrity,prefix="RUM_V11_DATA_INTEGRITY"},
-                {name="Confidence_Report",data=confidence,prefix="RUM_V11_CONFIDENCE"},
+                {name="Semantic_Map",data=semantic,prefix="RUM_V11_SEMANTIC_MAP",fields={{f="remotes",t="table"}}},
+                {name="Action_Lifecycle",data=lifecycle,prefix="RUM_V11_ACTION_LIFECYCLE",fields={{f="lifecycles",t="table"}}},
+                {name="Remote_Dossier",data=dossier,prefix="RUM_V11_REMOTE_DOSSIER",fields={{f="cards",t="table"},{f="session",t="string"}}},
+                {name="Coverage_Heatmap",data=heatmap,prefix="RUM_V11_COVERAGE_HEATMAP",fields={{f="zones",t="table"}}},
+                {name="Contradiction_Report",data=contradictions,prefix="RUM_V11_CONTRADICTION",fields={{f="contradictions",t="table"}}},
+                {name="Data_Integrity",data=dataIntegrity,prefix="RUM_V11_DATA_INTEGRITY",fields={}},
+                {name="Confidence_Report",data=confidence,prefix="RUM_V11_CONFIDENCE",fields={{f="remotes",t="table"}}},
             }
             local rows,vers={}, {}
             for _,ck in ipairs(checks) do
@@ -18119,13 +18127,85 @@ do
                 else
                     local sch=tostring(ck.data.schema or "")
                     local ok=sch:sub(1,#ck.prefix)==ck.prefix
-                    rows[#rows+1]={file=ck.name,status=ok and "OK" or "UNEXPECTED_SCHEMA",schemaFound=sch}
+                    local sIssues={}
+                    for _,fld in ipairs(ck.fields) do
+                        local fv=ck.data[fld.f]
+                        if type(fv)~=fld.t then
+                            sIssues[#sIssues+1]=("Thiếu/sai kiểu '%s' (cần %s, nhận %s)"):format(fld.f,fld.t,type(fv))
+                        end
+                    end
+                    local st=(ok and #sIssues==0) and "OK" or (not ok and "UNEXPECTED_SCHEMA" or "STRUCTURE_ISSUE")
+                    rows[#rows+1]={file=ck.name,status=st,schemaFound=sch,structureIssues=#sIssues>0 and sIssues or nil}
                     local v=sch:match("_V(%d+)$");if v then vers[v]=(vers[v] or 0)+1 end
                 end
             end
             local nv=0;for _ in pairs(vers) do nv=nv+1 end
-            return {schema="RUM_INSIGHT_EVIDENCE_SCHEMA_VALIDATOR_V1",files=rows,distinctVersions=nv,
-                versionCompatible=(nv<=1)}
+            return {schema="RUM_INSIGHT_EVIDENCE_SCHEMA_VALIDATOR_V1",files=rows,distinctVersions=nv,versionCompatible=(nv<=1)}
+        end)
+
+        -- 15) Independent Business Rule Verification (tuy chon, doc Business_Rules.json)
+        local bizRuleVer=timed("businessRuleVerification",function()
+            if type(businessRules)~="table" or type(businessRules.rules)~="table" then
+                return {status="NO_RULES_DEFINED",note="Tùy chọn: tạo RUM_Export/Business_Rules.json để kiểm chứng luật nghiệp vụ độc lập."}
+            end
+            local rows={}
+            for _,rule in ipairs(businessRules.rules) do
+                local card=cardByRemote[rule.remote]
+                local st,det="NOT_OBSERVED","Chưa có Remote_Dossier card cho remote này."
+                if card then
+                    if rule.expect=="state_key_changes" then
+                        local hit=false
+                        for _,k in ipairs(type(card.stateKeysChanged)=="table" and card.stateKeysChanged or {}) do
+                            if tostring(type(k)=="table" and k.name or k)==tostring(rule.key) then hit=true;break end
+                        end
+                        if hit then st,det="SATISFIED_IN_OBSERVED_DATA","Khóa state '"..tostring(rule.key).."' có đổi trong dữ liệu quan sát."
+                        else st,det="NOT_OBSERVED","Không thấy khóa state '"..tostring(rule.key).."' trong stateKeysChanged." end
+                    elseif rule.expect=="requires_state" then
+                        local hit=false
+                        for _,cond in ipairs(type(card.stateConditions)=="table" and card.stateConditions or {}) do
+                            if tostring(cond.key)==tostring(rule.key) then hit=true;break end
+                        end
+                        if hit then st,det="SATISFIED_IN_OBSERVED_DATA","Có điều kiện state theo khóa '"..tostring(rule.key).."'."
+                        else st,det="NOT_OBSERVED","Không thấy điều kiện theo khóa '"..tostring(rule.key).."'." end
+                    else
+                        st,det="UNKNOWN_RULE_TYPE","Trường 'expect' cần là 'state_key_changes' hoặc 'requires_state'."
+                    end
+                end
+                rows[#rows+1]={ruleId=rule.id,remote=rule.remote,expect=rule.expect,key=rule.key,status=st,detail=det}
+            end
+            return {schema="RUM_INSIGHT_BUSINESS_RULE_VERIFICATION_V1",rules=rows,totalRules=#rows}
+        end)
+
+        -- 16) Data Quality Gate V2 (tong hop PASS/FAIL + blockers + warnings + baseScore)
+        local qualityGate=timed("dataQualityGate",function()
+            local score,blockers,warnings=100,{},{}
+            if type(dataIntegrity)=="table" then
+                if dataIntegrity.verdict=="SIGNIFICANT_RAW_LOSS" then score=score-50;warnings[#warnings+1]="Data_Integrity: SIGNIFICANT_RAW_LOSS"
+                elseif dataIntegrity.verdict=="MINOR_RAW_LOSS" then score=score-15;warnings[#warnings+1]="Data_Integrity: MINOR_RAW_LOSS"
+                elseif dataIntegrity.verdict=="SUMMARY_ONLY_INCOMPLETE" then score=score-25;warnings[#warnings+1]="Data_Integrity: SUMMARY_ONLY_INCOMPLETE" end
+            end
+            if type(dossier)=="table" and (dossier.omittedRemotes or 0)>0 then
+                score=score-5;warnings[#warnings+1]="Remote_Dossier bỏ qua "..tostring(dossier.omittedRemotes).." remote"
+            end
+            if #analysisErrors>0 then
+                score=score-math.min(30,5*#analysisErrors);warnings[#warnings+1]=("Có %d lỗi phân tích phụ"):format(#analysisErrors)
+            end
+            for _,f in ipairs(type(schemaVal)=="table" and schemaVal.files or {}) do
+                if f.status=="UNEXPECTED_SCHEMA" then blockers[#blockers+1]="Schema bất thường: "..tostring(f.file)
+                elseif f.status=="STRUCTURE_ISSUE" then blockers[#blockers+1]="Cấu trúc tệp lỗi: "..tostring(f.file) end
+            end
+            for _,iss in ipairs(type(consistency)=="table" and consistency.issues or {}) do warnings[#warnings+1]=iss end
+            if type(txIntegrity)=="table" and (txIntegrity.totalFlagged or 0)>0 then
+                warnings[#warnings+1]=tostring(txIntegrity.totalFlagged).." remote economy bị gắn cờ nghi vấn giao dịch."
+            end
+            if type(fpFnAudit)=="table" then
+                local n=#(fpFnAudit.falsePositiveCandidates or {})+#(fpFnAudit.falseNegativeCandidates or {})
+                if n>0 then warnings[#warnings+1]=tostring(n).." nghi vấn false positive/negative." end
+            end
+            score=math.max(0,score)
+            local verdict=score>=85 and "GOOD" or (score>=60 and "ACCEPTABLE_WITH_GAPS" or "POOR_REVIEW_BEFORE_USE")
+            local gate=(#blockers==0 and score>=60) and "PASS" or "FAIL"
+            return {schema="RUM_INSIGHT_DATA_QUALITY_GATE_V2",gate=gate,score=score,verdict=verdict,blockers=blockers,warnings=warnings}
         end)
 
         local modules={
@@ -18133,49 +18213,78 @@ do
             shopIntelligence=shopIntel,minigameIntelligence=minigameIntel,successVerification=successVer,
             rarityIntelligence=rarityIntel,progressionGraph=progGraph,missingEvidence=missingEv,dataQualityGate=qualityGate,
             worldInteractionMap=worldMap,falsePosNegAudit=fpFnAudit,transactionIntegrity=txIntegrity,
-            reportConsistency=consistency,evidenceSchemaValidator=schemaVal,
+            reportConsistency=consistency,evidenceSchemaValidator=schemaVal,businessRuleVerification=bizRuleVer,
         }
-        local summaryRows={}
+        local summaryRows,totalMs,totalMemKB={}, 0,0
         for name,data in pairs(modules) do
             local cnt=nil
-            for _,f in ipairs({"remotes","entries","cells","files","issues","flaggedRemotes","falsePositiveCandidates"}) do
+            for _,f in ipairs({"remotes","entries","cells","files","issues","flaggedRemotes","rules","falsePositiveCandidates"}) do
                 if type(data[f])=="table" then cnt=#data[f];break end
             end
-            summaryRows[#summaryRows+1]={module=name,status=data.status or "COMPUTED",itemCount=cnt,buildTimeMs=perf[name]}
+            local ms=perf[name] or 0
+            local mk=memKB[name] or 0
+            totalMs=totalMs+ms;totalMemKB=totalMemKB+mk
+            summaryRows[#summaryRows+1]={module=name,status=data.status or "COMPUTED",itemCount=cnt,buildTimeMs=ms,memDeltaKB=memKB[name]}
         end
         table.sort(summaryRows,function(a,b) return a.module<b.module end)
 
-        modules.schema="RUM_V11_GAMEPLAY_INSIGHTS_V2"
+        local placeId,placeVersion
+        pcall(function() placeId,placeVersion=game.PlaceId,game.PlaceVersion end)
+        modules.schema="RUM_V11_GAMEPLAY_INSIGHTS_V3"
+        modules.benchmarkTag={placeId=placeId,placeVersion=placeVersion,totalBuildTimeMs=r2(totalMs),totalMemDeltaKB=r2(totalMemKB)}
         modules.summary=summaryRows
         modules.note="Tích hợp trực tiếp vào V11 (chạy tự động khi bấm FULL SCAN). Các mục V11 đã có bản mạnh hơn (V9 Economy, V9 Progression, Dependency_Report, Failure_Analysis, RateLimit, Dynamic_Content, Baseline, writeVerified, redactText, RUM.Tests) được giữ nguyên từ lõi V11."
         return modules
     end
 
-    -- Tao san script Server Verification Helper (cho chu game dan vao ServerScriptService trong Roblox Studio)
-    -- Tu dong dien truoc WATCH_LIST va WATCH_ATTRIBUTES tu du lieu da quan sat trong phien!
+    -- Noi tiep Stability_Log.json qua nhieu lan chay FULL SCAN / EXPORT (de so sanh hieu nang + bo nho + multi-game)
+    function IN.updateStabilityLog(insights)
+        local path=RUM.Storage.exportPath("Stability_Log.json")
+        local existing=RUM.Storage.readJson(path,512*1024) or {schema="RUM_INSIGHT_STABILITY_LOG_V1",entries={}}
+        if type(existing.entries)~="table" then existing.entries={} end
+        local bt=type(insights)=="table" and insights.benchmarkTag or {}
+        existing.entries[#existing.entries+1]={
+            runAtUnix=os.time(),
+            totalBuildTimeMs=bt.totalBuildTimeMs or 0,
+            memDeltaKB=bt.totalMemDeltaKB or 0,
+            placeId=bt.placeId,
+            placeVersion=bt.placeVersion,
+            qualityGate=type(insights)=="table" and insights.dataQualityGate and insights.dataQualityGate.gate or nil,
+        }
+        while #existing.entries>200 do table.remove(existing.entries,1) end
+        existing.note="Mỗi lần FULL SCAN / EXPORT nối thêm 1 dòng để theo dõi xu hướng hiệu năng/bộ nhớ và so sánh giữa nhiều game (placeId)."
+        return existing
+    end
+
+    -- Tao san script Server Verification Helper V3 (co BUSINESS_RULES_SERVER + verifyBusinessRules cho chu game dan vao ServerScriptService)
     function IN.generateServerHelper(dossier,stateChanges)
-        local watchRemotes,seenR={}, {}
+        local watchRemotes,seenR,sampleR={}, {}, nil
         for _,card in ipairs(type(dossier)=="table" and type(dossier.cards)=="table" and dossier.cards or {}) do
             local nm=lastSeg(tostring(card.remote or ""))
             if nm~="" and not seenR[nm] and #watchRemotes<15 then
                 seenR[nm]=true
+                sampleR=sampleR or nm
                 watchRemotes[#watchRemotes+1]=string.format("    %q,",nm)
             end
         end
-        local watchAttrs,seenA={}, {}
+        local watchAttrs,seenA,sampleA={}, {}, nil
         for _,row in ipairs(type(stateChanges)=="table" and type(stateChanges.byKeyFrequency)=="table" and stateChanges.byKeyFrequency or {}) do
             local k=tostring(row.key or "")
             local attr=k:match("^PlayerAttr%.(.+)$") or k:match("^leaderstats%.(.+)$") or k:match("^CharAttr%.(.+)$")
             if attr and not seenA[attr] and #watchAttrs<12 then
                 seenA[attr]=true
+                sampleA=sampleA or attr
                 watchAttrs[#watchAttrs+1]=string.format("    %q,",attr)
             end
         end
         local rBlock=#watchRemotes>0 and table.concat(watchRemotes,"\n") or '    -- "RemoteNameHere",'
         local aBlock=#watchAttrs>0 and table.concat(watchAttrs,"\n") or '    -- "Coins", "Level",'
+        local ruleSample=(sampleR and sampleA)
+            and string.format('    -- {remote = %q, attribute = %q, direction = "any", mustChange = true},',sampleR,sampleA)
+            or '    -- {remote = "BuyItem", attribute = "Coins", direction = "decrease", mustChange = true},'
         return table.concat({
             "-- ============================================================================",
-            "-- RUM SERVER VERIFICATION HELPER (tu dong sinh tu V11 FULL SCAN)",
+            "-- RUM SERVER VERIFICATION HELPER V3 (tu dong sinh tu V11 FULL SCAN)",
             "-- CHI DANH CHO CHU GAME: dan vao 1 Script trong ServerScriptService (Roblox Studio).",
             "-- KHONG chay tren client/executor. Dung de doi chieu su that phia server voi gia thuyet V11.",
             "-- ============================================================================",
@@ -18191,6 +18300,11 @@ do
             "local SAVE_TO_DATASTORE = false",
             "local DATASTORE_NAME = \"RUM_ServerVerificationLog\"",
             "",
+            "-- Khai bao luat nghiep vu phia server (direction = \"increase\" | \"decrease\" | \"any\", mustChange = true/false)",
+            "local BUSINESS_RULES_SERVER = {",
+            ruleSample,
+            "}",
+            "",
             "local DataStoreService = SAVE_TO_DATASTORE and game:GetService(\"DataStoreService\") or nil",
             "local store = DataStoreService and DataStoreService:GetDataStore(DATASTORE_NAME) or nil",
             "",
@@ -18198,6 +18312,29 @@ do
             "    local out = {}",
             "    for _, attrName in ipairs(WATCH_ATTRIBUTES) do out[attrName] = player:GetAttribute(attrName) end",
             "    return out",
+            "end",
+            "",
+            "local function verifyBusinessRules(remoteName, before, after)",
+            "    local verdicts = {}",
+            "    for _, rule in ipairs(BUSINESS_RULES_SERVER) do",
+            "        if rule.remote == remoteName then",
+            "            local b, a = before[rule.attribute], after[rule.attribute]",
+            "            local status, detail",
+            "            if b == nil or a == nil then",
+            "                status, detail = \"NOT_APPLICABLE\", \"Thuoc tinh khong co gia tri: \" .. tostring(rule.attribute)",
+            "            elseif rule.mustChange and b == a then",
+            "                status, detail = \"VIOLATED\", \"Yeu cau thay doi nhung giu nguyen: \" .. tostring(b)",
+            "            elseif rule.direction == \"increase\" and type(a) == \"number\" and type(b) == \"number\" and not (a > b) then",
+            "                status, detail = \"VIOLATED\", (\"Yeu cau TANG nhung %s -> %s\"):format(tostring(b), tostring(a))",
+            "            elseif rule.direction == \"decrease\" and type(a) == \"number\" and type(b) == \"number\" and not (a < b) then",
+            "                status, detail = \"VIOLATED\", (\"Yeu cau GIAM nhung %s -> %s\"):format(tostring(b), tostring(a))",
+            "            else",
+            "                status, detail = \"SATISFIED\", (\"Khop luat: %s -> %s\"):format(tostring(b), tostring(a))",
+            "            end",
+            "            verdicts[#verdicts + 1] = {attribute = rule.attribute, direction = rule.direction, status = status, detail = detail}",
+            "        end",
+            "    end",
+            "    return verdicts",
             "end",
             "",
             "local function logEntry(entry)",
@@ -18225,7 +18362,7 @@ do
             "                for _, attrName in ipairs(WATCH_ATTRIBUTES) do",
             "                    if before[attrName] ~= after[attrName] then changed[attrName] = {before = before[attrName], after = after[attrName]} end",
             "                end",
-            "                logEntry({remote = remoteName, player = player.Name, userId = player.UserId, argsReceivedByServer = args, attributesChanged = changed})",
+            "                logEntry({remote = remoteName, player = player.Name, userId = player.UserId, argsReceivedByServer = args, attributesChanged = changed, businessRuleVerdicts = verifyBusinessRules(remoteName, before, after)})",
             "            end)",
             "        end)",
             "        print(\"[RUM Server Verify] Dang theo doi RemoteEvent: \" .. remoteName)",
@@ -18239,7 +18376,7 @@ do
             "            for _, attrName in ipairs(WATCH_ATTRIBUTES) do",
             "                if before[attrName] ~= after[attrName] then changed[attrName] = {before = before[attrName], after = after[attrName]} end",
             "            end",
-            "            logEntry({remote = remoteName, player = player.Name, userId = player.UserId, argsReceivedByServer = {...}, serverReturnValue = result, attributesChanged = changed})",
+            "            logEntry({remote = remoteName, player = player.Name, userId = player.UserId, argsReceivedByServer = {...}, serverReturnValue = result, attributesChanged = changed, businessRuleVerdicts = verifyBusinessRules(remoteName, before, after)})",
             "            return result",
             "        end",
             "        print(\"[RUM Server Verify] Dang theo doi RemoteFunction: \" .. remoteName)",
@@ -18251,6 +18388,32 @@ do
         },"\n")
     end
 end
+
+-- Tu kiem thu runtime cho Gameplay Insights V3 (dua tren RUM_ADDON_UNIT_TESTS)
+RUM.Tests.add("insights V3: actionChains, ha cap doc lap DISPUTED+LOW_CONFIDENCE, businessRule, gate V2",function()
+    local res=IN.gameplayInsights({
+        semantic={schema="RUM_V11_SEMANTIC_MAP_V1",remotes={BuyItem={category="economy",confidence=0.8},OpenInv={category="inventory",confidence=0.6}}},
+        dossier={schema="RUM_V11_REMOTE_DOSSIER_V1",session="S1700000000-1",cards={{remote="BuyItem",calls=5,measured=5,successRate=0.8,stateKeysChanged={"Coins"}}}},
+        lifecycle={schema="RUM_V11_ACTION_LIFECYCLE_V1",lifecycles={{remote="BuyItem",state="completed",startedAt=10},{remote="OpenInv",state="completed",startedAt=10.5}}},
+        verifier={schema="RUM_V11_FUNCTION_VERIFICATION_V1",functions={{remote="BuyItem",verdict="VERIFIED_WORKING"}}},
+        heatmap={schema="RUM_V11_COVERAGE_HEATMAP_V1",zones={{zone="economy",total=2,neverCalled=0,coveragePct=100}}},
+        contradictions={schema="RUM_V11_CONTRADICTION_REPORT_V1",contradictions={{remote="BuyItem"}}},
+        confidence={schema="RUM_V11_CONFIDENCE_ENGINE_V1",remotes={{remote="BuyItem",confidence={score=20}}}},
+        dataIntegrity={schema="RUM_V11_DATA_INTEGRITY_V1",verdict="GOOD"},
+        businessRules={rules={{id="r1",remote="BuyItem",expect="state_key_changes",key="Coins"},{id="r2",remote="BuyItem",expect="state_key_changes",key="MissingKey"}}},
+        calls={{remote="BuyItem",observed=true,outcome="no_change",clock=1},{remote="BuyItem",observed=true,outcome="no_change",clock=2},{remote="BuyItem",observed=true,outcome="state_changed",clock=3}},
+        posSamples={{t=1,c=1,x=0,y=0,z=0},{t=3,c=3,x=10,y=0,z=0}},
+    })
+    local sv=res.successVerification.remotes[1]
+    local okTier=sv and sv.upgradedTier:find("DISPUTED",1,true)~=nil and sv.upgradedTier:find("LOW_CONFIDENCE",1,true)~=nil
+    local okChain=#(res.gameplayLifecycle.actionChains or {})>=1
+    local okBiz=res.businessRuleVerification.rules[1].status=="SATISFIED_IN_OBSERVED_DATA" and res.businessRuleVerification.rules[2].status=="NOT_OBSERVED"
+    local okTx=(res.transactionIntegrity.totalFlagged or 0)>=1
+    local okGate=res.dataQualityGate.gate=="PASS"
+    local okMap=(res.worldInteractionMap.matchedCalls or 0)>=3
+    return okTier and okChain and okBiz and okTx and okGate and okMap,
+        ("tier=%s chain=%s biz=%s tx=%s gate=%s map=%s"):format(tostring(okTier),tostring(okChain),tostring(okBiz),tostring(okTx),tostring(okGate),tostring(okMap))
+end)
 
 return IN
 end)()
@@ -24134,8 +24297,12 @@ do
             note=V.redactExport and "Dữ liệu xuất đã được che. Nhật ký thô trên đĩa (RUM_MASTER_..._REMOTE_RAW.jsonl) KHÔNG bị che." or "Che dữ liệu đang TẮT: tệp xuất giữ nguyên giá trị."}
         put({key="Data_Integrity.json",kind="json",data=dataIntegrity})
         local okGI,gameplayInsights=pcall(IN.gameplayInsights,{semantic=c.semantic,lifecycle=c.lifecycle,stateChanges=c.stateChanges,dossier=c.dossier,verifier=c.verifier,heatmap=c.heatmap,confidence=c.confidence,contradictions=c.contradictions,calls=c.calls,uncalled=c.unc,dataIntegrity=dataIntegrity,analysisErrors=c.analysisErrors,posSamples=V7.posSampler.samples,posInterval=V7.posSampler.interval})
-        if not okGI or type(gameplayInsights)~="table" then gameplayInsights={schema="RUM_V11_GAMEPLAY_INSIGHTS_V2",status="ERROR",error=tostring(gameplayInsights):sub(1,120)} end
+        if not okGI or type(gameplayInsights)~="table" then gameplayInsights={schema="RUM_V11_GAMEPLAY_INSIGHTS_V3",status="ERROR",error=tostring(gameplayInsights):sub(1,120)} end
         put({key="Gameplay_Insights.json",kind="json",data=gameplayInsights})
+        local okSL,stabLog=pcall(IN.updateStabilityLog,gameplayInsights)
+        if okSL and type(stabLog)=="table" then
+            RUM.V11.writeVerified("Stability_Log.json",U.jenc(stabLog) or "{}","json",{folder=true,redact=V.redactExport})
+        end
         if #V7.posSampler.samples>0 then
             put({key="Position_Samples.json",kind="json",data={schema="RUM_WORLD_POSITION_SAMPLES_V1",intervalSeconds=V7.posSampler.interval,startedAtUnix=V7.posSampler.startedAtUnix,count=#V7.posSampler.samples,samples=V7.posSampler.samples}})
         end
@@ -24152,7 +24319,7 @@ do
             counts={callsTotal=#calls,rawLines=#lines,rawEvents=rawStats.events,remotesKnown=#c.known,remotesNeverCalled=#c.unc,encodeFailures=encFail,rawParts=#rawSpecs,dossierRemotes=c.dossier and c.dossier.remotes,dependencyEdges=c.deps and c.deps.edgeTotal,csvRedactions=csvRed,compactDedupedEvents=argDedup,
                 actions=c.actionLog and c.actionLog.total,uiIntervals=c.uiLife and c.uiLife.total,stateChanges=c.stateChanges and #(c.stateChanges.changes or {}),failingRemotes=c.failures and #(c.failures.remotes or {}),verifiedWorking=c.verifier and c.verifier.summary and c.verifier.summary.VERIFIED_WORKING,
                 noisyStateKeys=c.stateChanges and c.stateChanges.noisyKeysCount,contradictionsFound=c.contradictions and c.contradictions.total,
-                dynamicNewRemotes=c.dynamic and c.dynamic.newRemotesCalledMidSession and #c.dynamic.newRemotesCalledMidSession,dataIntegrityVerdict=dataIntegrity.verdict,insightsQualityVerdict=gameplayInsights and gameplayInsights.dataQualityGate and gameplayInsights.dataQualityGate.verdict,insightsQualityScore=gameplayInsights and gameplayInsights.dataQualityGate and gameplayInsights.dataQualityGate.score}})}
+                dynamicNewRemotes=c.dynamic and c.dynamic.newRemotesCalledMidSession and #c.dynamic.newRemotesCalledMidSession,dataIntegrityVerdict=dataIntegrity.verdict,insightsQualityVerdict=gameplayInsights and gameplayInsights.dataQualityGate and gameplayInsights.dataQualityGate.verdict,insightsQualityScore=gameplayInsights and gameplayInsights.dataQualityGate and gameplayInsights.dataQualityGate.score,insightsQualityGate=gameplayInsights and gameplayInsights.dataQualityGate and gameplayInsights.dataQualityGate.gate}})}
         put(fullSpec)
         V.lastExport={at=U.utc(),files=files,ok=#bad==0,completeness=completeness,benchmark=bench,reference=c.refCmp,redaction=redaction,behavior=c.behavior.summary,dossier=c.dossier,clock=clk,functionVerification=c.verifier and c.verifier.summary,actionsCount=c.actionLog and c.actionLog.total}
         if #bad>0 then
