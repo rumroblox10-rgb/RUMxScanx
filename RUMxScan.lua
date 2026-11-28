@@ -1513,7 +1513,7 @@ end
 local function exportDebugFile()
     if closed then return false,"đã đóng" end
     if not RUM.Storage.caps().write then log("ERROR","Debug export: file writing unavailable");return false,"không có writefile" end
-    local filename=("RUM_DEBUG_%s_%d.txt"):format(os.date("!%Y%m%d_%H%M%S"),math.floor(os.clock()*1000))
+    local filename=RUM.Storage.exportPath(("RUM_DEBUG_%s_%d.txt"):format(os.date("!%Y%m%d_%H%M%S"),math.floor(os.clock()*1000)))
     local data=formatDebugReport()
     local ok,err=RUM.Storage.write(filename,data,{verify=true})
     if ok then
@@ -2122,7 +2122,7 @@ local function startEventRecorder(idFor,mode,opts)
     -- Che do lien tuc: tran tong lon hon; tran theo doi tuong/lop tinh THEO PHUT (reset moi 60s) de khong im lang doi tuong ca buoi choi.
     local continuous=type(opts)=="table" and opts.continuous==true
     local evMax,perInstMax,perClassMax,interactExtra,watchMax=EVENT_MAX,EVENT_PER_INSTANCE,EVENT_PER_CLASS,INTERACTION_EXTRA,WATCH_MAX
-    if continuous then evMax,perInstMax,perClassMax,interactExtra,watchMax=40000,120,300,5000,6000 end
+    if continuous then evMax,perInstMax,perClassMax,interactExtra,watchMax=60000,300,600,8000,6000 end
     local startedAt=os.clock()
     local events,conns={}, {}
     local stopped=false
@@ -4708,7 +4708,7 @@ function M.start()
             if dt>0.1 then capture.framesOver100=capture.framesOver100+1 end
         end)
     end)
-    connections[#connections+1]={Disconnect=function() for _=1,20 do pcall(capture.spill.flush,3) end pcall(RUM.V11.finish) end}
+    connections[#connections+1]={Disconnect=function() pcall(M.stopPosSampler) for _=1,20 do pcall(capture.spill.flush,3) end pcall(RUM.V11.finish) end}
     task.spawn(function()
         while not closed do
             task.wait(1.5)
@@ -6573,6 +6573,37 @@ function M.refresh(snap)
     snap.commFrozen=true
 end
 
+-- ======================= WORLD POSITION SAMPLER (tich hop tu dong vao FULL SCAN / REC) =======================
+M.posSampler={active=false,interval=2,maxSamples=20000,samples={},startedAtUnix=nil}
+function M.samplePosOnce()
+    local ps=M.posSampler
+    local ok=pcall(function()
+        local ch=LocalPlayer and LocalPlayer.Character
+        local root=ch and ch:FindFirstChild("HumanoidRootPart")
+        if root then
+            local p=root.Position
+            ps.samples[#ps.samples+1]={t=os.time(),c=roundTo(os.clock(),3),x=roundTo(p.X,1),y=roundTo(p.Y,1),z=roundTo(p.Z,1)}
+            if #ps.samples>ps.maxSamples then table.remove(ps.samples,1) end
+        end
+    end)
+    return ok
+end
+function M.startPosSampler()
+    local ps=M.posSampler
+    if ps.active then return end
+    ps.active=true
+    ps.startedAtUnix=ps.startedAtUnix or os.time()
+    task.spawn(function()
+        while ps.active and not closed do
+            M.samplePosOnce()
+            task.wait(ps.interval)
+        end
+    end)
+end
+function M.stopPosSampler()
+    M.posSampler.active=false
+end
+
 function M.emitSourceText(texts,emit,pause,asJson,encode)
     texts=texts or {}
     if asJson then
@@ -7303,7 +7334,7 @@ local function mergeScripts(db,snap)
     local ok=0
     for _,s in pairs(db.scripts) do if s.entry.status=="ok" then ok=ok+1 end end
     db.sourceKnownOk=ok
-    db.sourceClientScripts=math.max(db.sourceClientScripts,sl.clientScripts or 0)
+    db.sourceClientScripts=math.max(db.sourceClientScripts,sl.clientScripts or 0,ok)
     db.sourceRemaining=math.max(0,db.sourceClientScripts-ok)
     return rep
 end
@@ -7719,7 +7750,7 @@ debugExtra=function()
     for _ in pairs(db.remotes) do remotes=remotes+1 end
     local c=db.counters
     local out={"","== MASTER DATABASE ==",
-        ("scans=%d objects=%d (present %d) remotes=%d scripts ok=%d/%d rawCalls=%d"):format(#db.scans,#db.order,present,remotes,db.sourceKnownOk,db.sourceClientScripts,#db.rawCalls),
+        ("scans=%d objects=%d (present %d) remotes=%d scripts ok=%d/%d rawCalls=%d rawIncoming=%d"):format(#db.scans,#db.order,present,remotes,db.sourceKnownOk,db.sourceClientScripts,#db.rawCalls,#db.rawIncoming),
         ("dedupe: objectsNew=%d reused=%d changed=%d scriptsUnchanged=%d rawDuplicatesSkipped=%d mergesRefused=%d rawDropped=%d"):format(
             c.objectsNew,c.objectsReused,c.objectsChanged,c.scriptsUnchanged,c.rawDuplicatesSkipped,c.duplicateMergesRefused,c.rawDropped)}
     for _,i in ipairs(db.lastIssues or {}) do
@@ -17590,6 +17621,637 @@ end)
 return B
 end)()
 
+
+-- ---------- 20) GAMEPLAY INSIGHTS V2 (tich hop tron bo V11 + Addon V2 + World Position Sampler) ----------
+-- Chay tu dong cung FULL SCAN / EXPORT. Khong can chay file roi.
+-- Gom 15 module phan tich + Summary (buildTimeMs):
+--   1. Gameplay_Lifecycle (+ Action Chains <= 2.5s)
+--   2. Inventory_Intelligence
+--   3. Equipment_Intelligence
+--   4. Shop_Intelligence
+--   5. Minigame_Intelligence
+--   6. Success_Verification (+ Uncertainty Propagation: ha cap DISPUTED_/LOW_CONFIDENCE_)
+--   7. Rarity_Intelligence
+--   8. Progression_Graph (cap remote)
+--   9. Missing_Evidence (ket hop uncalled that tu V11)
+--  10. Data_Quality_Gate (0-100)
+--  11. World_Interaction_Map (ghep tu V7.posSampler cung moc os.clock() voi V11)
+--  12. False_Pos_Neg_Audit (doi chieu Function_Verification vs Contradiction + Action_Lifecycle)
+--  13. Transaction_Integrity (phat hien economy remote goi >=3 lan nhung khong doi state)
+--  14. Report_Consistency (doi chieu cheo Dossier / Semantic / Heatmap)
+--  15. Evidence_Schema_Validator (kiem tra schema RUM_V11_* va tinh dong nhat phien ban)
+--  16. Insight_Summary (muc luc + buildTimeMs tung module)
+do
+    local function med(t)
+        if #t==0 then return nil end
+        local s={}
+        for i,v in ipairs(t) do s[i]=v end
+        table.sort(s)
+        local n=#s
+        if n%2==1 then return s[(n+1)/2] end
+        return (s[n/2]+s[n/2+1])/2
+    end
+    local EQUIP_KW={"equip","unequip","wear","wield"}
+    local MINIGAME_KW={"score","timer","countdown","round","combo","win","lose","fail","wave","lives","streak"}
+    local RARITY_KW={"common","uncommon","rare","epic","legendary","mythic","mythical","secret","ultra","divine","godly"}
+    local CHAIN_WIN=2.5
+
+    function IN.gameplayInsights(ctx)
+        ctx=ctx or {}
+        local semantic=ctx.semantic
+        local lifecycle=ctx.lifecycle
+        local stateChanges=ctx.stateChanges
+        local dossier=ctx.dossier
+        local verifier=ctx.verifier
+        local heatmap=ctx.heatmap
+        local confidence=ctx.confidence
+        local contradictions=ctx.contradictions
+        local calls=ctx.calls or {}
+        local uncalled=ctx.uncalled or {}
+        local dataIntegrity=ctx.dataIntegrity
+        local analysisErrors=ctx.analysisErrors or {}
+        local posSamples=ctx.posSamples or {}
+        local posInterval=tonumber(ctx.posInterval) or 2
+
+        -- Doc tuy chon Semantic_Aliases.json (neu nguoi dung tao de ghi de phan loai ten remote)
+        local aliases=RUM.Storage.readJson(RUM.Storage.exportPath("Semantic_Aliases.json"),256*1024)
+            or RUM.Storage.readJson("Semantic_Aliases.json",256*1024)
+
+        local cardByRemote={}
+        for _,card in ipairs(type(dossier)=="table" and type(dossier.cards)=="table" and dossier.cards or {}) do
+            if card.remote then cardByRemote[card.remote]=card end
+        end
+        local function semCat(rm)
+            if type(aliases)=="table" then
+                if aliases[rm] then return aliases[rm] end
+                local nm=tostring(rm):lower()
+                for k,cat in pairs(aliases) do
+                    if type(k)=="string" and nm:find(k:lower(),1,true) then return cat end
+                end
+            end
+            local e=type(semantic)=="table" and type(semantic.remotes)=="table" and semantic.remotes[rm]
+            return e and e.category or "unknown"
+        end
+
+        local perf={}
+        local function timed(name,fn)
+            local t0=os.clock()
+            local ok,res=pcall(fn)
+            perf[name]=r2((os.clock()-t0)*1000)
+            if ok and type(res)=="table" then return res end
+            return {status="ERROR",error=tostring(res):sub(1,120)}
+        end
+
+        -- 1) Gameplay Lifecycle + Action Chains
+        local gameplayLifecycle=timed("gameplayLifecycle",function()
+            if type(lifecycle)~="table" or type(lifecycle.lifecycles)~="table" then return {status="NO_DATA"} end
+            local byR={}
+            for _,e in ipairs(lifecycle.lifecycles) do
+                local rm=e.remote or "(không gọi remote nào)"
+                local g=byR[rm]
+                if not g then g={remote=rm,total=0,states={},delays={},fails={}};byR[rm]=g end
+                g.total=g.total+1
+                g.states[e.state]=(g.states[e.state] or 0)+1
+                if e.calledAtDelaySeconds then g.delays[#g.delays+1]=e.calledAtDelaySeconds end
+                if e.failureReason then g.fails[e.failureReason]=(g.fails[e.failureReason] or 0)+1 end
+            end
+            local rows={}
+            for rm,g in pairs(byR) do
+                local topF,topN
+                for rs,n in pairs(g.fails) do if not topN or n>topN then topF,topN=rs,n end end
+                rows[#rows+1]={remote=rm,category=semCat(rm),totalActions=g.total,stateCounts=g.states,
+                    typicalDelaySeconds=med(g.delays),mostCommonFailureReason=topF,
+                    successRatePct=g.total>0 and r2(((g.states.completed or 0)/g.total)*100) or 0}
+            end
+            table.sort(rows,function(a,b) return a.totalActions>b.totalActions end)
+            local chains,cur={}, nil
+            for _,e in ipairs(lifecycle.lifecycles) do
+                local sa=tonumber(e.startedAt)
+                if cur and sa and cur.lastSa and (sa-cur.lastSa)<=CHAIN_WIN then
+                    cur.steps[#cur.steps+1]={remote=e.remote,state=e.state}
+                    cur.lastSa=sa
+                else
+                    if cur and #cur.steps>=2 then chains[#chains+1]=cur end
+                    cur={steps={{remote=e.remote,state=e.state}},lastSa=sa}
+                end
+            end
+            if cur and #cur.steps>=2 then chains[#chains+1]=cur end
+            local chainRows={}
+            for _,ch in ipairs(chains) do
+                local seq={}
+                for i,s in ipairs(ch.steps) do seq[i]=s.remote end
+                chainRows[#chainRows+1]={sequence=seq,stepCount=#ch.steps,steps=ch.steps}
+            end
+            table.sort(chainRows,function(a,b) return a.stepCount>b.stepCount end)
+            return {schema="RUM_INSIGHT_GAMEPLAY_LIFECYCLE_V1",remotes=cap(rows,200),actionChains=cap(chainRows,200),
+                note="Mẫu vòng đời gộp theo từng remote + chuỗi hành động liên tiếp (<= "..CHAIN_WIN.."s)."}
+        end)
+
+        -- 2) Inventory Intelligence
+        local inventoryIntel=timed("inventoryIntelligence",function()
+            if type(semantic)~="table" or type(semantic.remotes)~="table" then return {status="NO_DATA"} end
+            local rows={}
+            for rm,e in pairs(semantic.remotes) do
+                if semCat(rm)=="inventory" then
+                    local card=cardByRemote[rm]
+                    local itemP,capP={}, {}
+                    if card and card.parameters and card.parameters.params then
+                        for _,p in ipairs(card.parameters.params) do
+                            local pt=tostring(p.path or ""):lower()
+                            if pt:find("item") or pt:find("slot") or pt:find("id") or pt:find("qty") or pt:find("count") or pt:find("amount") then
+                                itemP[#itemP+1]={path=p.path,role=p.role,examples=p.examples}
+                            end
+                            if pt:find("capacity") or pt:find("maxslot") or pt:find("limit") or pt:find("size") then
+                                capP[#capP+1]={path=p.path,role=p.role,examples=p.examples}
+                            end
+                        end
+                    end
+                    rows[#rows+1]={remote=rm,semanticConfidence=e.confidence,likelyItemParams=itemP,likelyCapacityParams=capP,
+                        calls=card and card.calls,successRatePct=card and card.successRate and r2(card.successRate*100)}
+                end
+            end
+            table.sort(rows,function(a,b) return (a.calls or 0)>(b.calls or 0) end)
+            return {schema="RUM_INSIGHT_INVENTORY_V1",remotes=rows,totalFound=#rows}
+        end)
+
+        -- 3) Equipment Intelligence
+        local equipIntel=timed("equipmentIntelligence",function()
+            if type(semantic)~="table" or type(semantic.remotes)~="table" then return {status="NO_DATA"} end
+            local rows={}
+            for rm,e in pairs(semantic.remotes) do
+                local nm=tostring(rm):lower()
+                local isEq=false
+                for _,w in ipairs(EQUIP_KW) do if nm:find(w,1,true) then isEq=true;break end end
+                local card=cardByRemote[rm]
+                local hitStat=false
+                if card and type(card.stateKeysChanged)=="table" then
+                    for _,k in ipairs(card.stateKeysChanged) do if tostring(k.name or k):lower():find("equip") then hitStat=true;break end end
+                end
+                if isEq or hitStat then
+                    rows[#rows+1]={remote=rm,semanticCategory=semCat(rm),calls=card and card.calls,
+                        stateKeysChanged=card and card.stateKeysChanged,valueToOutcome=card and card.valueToOutcome,
+                        successRatePct=card and card.successRate and r2(card.successRate*100)}
+                end
+            end
+            table.sort(rows,function(a,b) return (a.calls or 0)>(b.calls or 0) end)
+            return {schema="RUM_INSIGHT_EQUIPMENT_V1",remotes=rows,totalFound=#rows}
+        end)
+
+        -- 4) Shop Intelligence
+        local shopIntel=timed("shopIntelligence",function()
+            if type(semantic)~="table" or type(semantic.remotes)~="table" then return {status="NO_DATA"} end
+            local rows={}
+            for rm,e in pairs(semantic.remotes) do
+                if semCat(rm)=="economy" then
+                    local card=cardByRemote[rm]
+                    if card then
+                        local priceP={}
+                        if card.parameters and card.parameters.params then
+                            for _,p in ipairs(card.parameters.params) do
+                                local pt=tostring(p.path or ""):lower()
+                                if pt:find("price") or pt:find("cost") or pt:find("amount") then
+                                    priceP[#priceP+1]={path=p.path,role=p.role,examples=p.examples}
+                                end
+                            end
+                        end
+                        rows[#rows+1]={remote=rm,calls=card.calls,successRatePct=card.successRate and r2(card.successRate*100),
+                            purchaseConditions=card.stateConditions,neverTogetherWith=card.neverAdjacentTo,
+                            rateLimit=card.rateLimit,priceLikeParams=priceP}
+                    end
+                end
+            end
+            table.sort(rows,function(a,b) return (a.calls or 0)>(b.calls or 0) end)
+            return {schema="RUM_INSIGHT_SHOP_V1",entries=rows,totalFound=#rows}
+        end)
+
+        -- 5) Minigame Intelligence
+        local minigameIntel=timed("minigameIntelligence",function()
+            if type(stateChanges)~="table" or type(stateChanges.byKeyFrequency)~="table" then return {status="NO_DATA"} end
+            local cands={}
+            for _,row in ipairs(stateChanges.byKeyFrequency) do
+                local kl=tostring(row.key or ""):lower()
+                for _,w in ipairs(MINIGAME_KW) do
+                    if kl:find(w,1,true) then cands[#cands+1]={key=row.key,matchedKeyword=w,changes=row.changes};break end
+                end
+            end
+            local seq={}
+            if #cands>0 and type(stateChanges.changes)=="table" then
+                local ks={}
+                for _,c in ipairs(cands) do ks[c.key]=true end
+                for _,e in ipairs(stateChanges.changes) do
+                    if ks[e.key] and #seq<300 then seq[#seq+1]={clock=e.clock,key=e.key,from=e.from,to=e.to} end
+                end
+            end
+            return {schema="RUM_INSIGHT_MINIGAME_V1",candidateKeys=cands,sampleSequence=seq}
+        end)
+
+        -- Chung cho #6 va #12: thong ke lifecycle + mau thuan + confidence
+        local lcByR={}
+        if type(lifecycle)=="table" and type(lifecycle.lifecycles)=="table" then
+            for _,e in ipairs(lifecycle.lifecycles) do
+                if e.remote then
+                    local g=lcByR[e.remote] or {completed=0,failed=0,total=0}
+                    g.total=g.total+1
+                    if e.state=="completed" then g.completed=g.completed+1 end
+                    if e.state=="failed" then g.failed=g.failed+1 end
+                    lcByR[e.remote]=g
+                end
+            end
+        end
+        local contraSet={}
+        if type(contradictions)=="table" and type(contradictions.contradictions)=="table" then
+            for _,ct in ipairs(contradictions.contradictions) do if ct.remote then contraSet[ct.remote]=true end end
+        end
+        local confScoreByR={}
+        if type(confidence)=="table" and type(confidence.remotes)=="table" then
+            for _,cf in ipairs(confidence.remotes) do
+                if cf.remote then
+                    confScoreByR[cf.remote]=(type(cf.confidence)=="table" and cf.confidence.score) or cf.confidenceScore
+                end
+            end
+        end
+
+        -- 6) Upgraded Success Verification (+ Uncertainty Propagation)
+        local successVer=timed("successVerification",function()
+            if type(verifier)~="table" or type(verifier.functions)~="table" then return {status="NO_DATA"} end
+            local rows={}
+            for _,v in ipairs(verifier.functions) do
+                local lc=lcByR[v.remote]
+                local tier
+                if lc and lc.total>=10 and lc.completed/lc.total>=0.8 then tier="VERIFIED_HIGH_SAMPLE"
+                elseif v.verdict=="VERIFIED_WORKING" and lc and lc.total>=3 then tier="VERIFIED_LOW_SAMPLE"
+                elseif v.verdict=="VERIFIED_WORKING" then tier="VERIFIED_NO_LIFECYCLE_CROSSCHECK"
+                else tier=v.verdict or "UNVERIFIED" end
+                local down=nil
+                if contraSet[v.remote] and tier:find("^VERIFIED") then
+                    down="Có mâu thuẫn trong Contradiction_Report -> hạ cấp"
+                    tier="DISPUTED_"..tier
+                end
+                local cs=confScoreByR[v.remote]
+                if type(cs)=="number" and cs<40 and tier:find("^VERIFIED") then
+                    down=(down and (down.."; ") or "").."Confidence_Report chấm điểm thấp (<40) -> hạ cấp"
+                    tier="LOW_CONFIDENCE_"..tier
+                end
+                rows[#rows+1]={remote=v.remote,originalVerdict=v.verdict,lifecycleSamples=lc and lc.total or 0,
+                    upgradedTier=tier,confidenceScore=cs,downgradeReason=down}
+            end
+            return {schema="RUM_INSIGHT_SUCCESS_VERIFICATION_V1",remotes=rows}
+        end)
+
+        -- 7) Rarity Intelligence
+        local rarityIntel=timed("rarityIntelligence",function()
+            if type(dossier)~="table" or type(dossier.cards)~="table" then return {status="NO_DATA"} end
+            local found={}
+            for _,card in ipairs(dossier.cards) do
+                if card.parameters and card.parameters.params then
+                    for _,p in ipairs(card.parameters.params) do
+                        for _,ex in ipairs(p.examples or {}) do
+                            local s=tostring(ex):lower()
+                            for _,w in ipairs(RARITY_KW) do
+                                if s:find(w,1,true) then
+                                    found[w]=found[w] or {}
+                                    found[w][#found[w]+1]={remote=card.remote,path=p.path,example=ex}
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            local rows={}
+            for w,list in pairs(found) do rows[#rows+1]={rarityWord=w,occurrences=#list,examples=cap(list,5)} end
+            table.sort(rows,function(a,b) return a.occurrences>b.occurrences end)
+            return {schema="RUM_INSIGHT_RARITY_V1",rarityWordsFound=rows}
+        end)
+
+        -- 8) Progression Graph (cap remote)
+        local progGraph=timed("progressionGraph",function()
+            if type(dossier)~="table" or type(dossier.cards)~="table" then return {status="NO_DATA"} end
+            local edges,nodes={}, {}
+            for _,card in ipairs(dossier.cards) do
+                nodes[card.remote]=true
+                for _,u in ipairs(card.unlocks or {}) do edges[#edges+1]={from=u.from or card.remote,to=u.to or card.remote,kind="unlocks"} end
+                for _,d in ipairs(card.dependsOn or {}) do edges[#edges+1]={from=d.from or card.remote,to=d.to or card.remote,kind="depends_on"} end
+            end
+            local nl={}
+            for n in pairs(nodes) do nl[#nl+1]=n end
+            table.sort(nl)
+            return {schema="RUM_INSIGHT_PROGRESSION_GRAPH_V1",nodes=nl,edges=edges}
+        end)
+
+        -- 9) Missing Evidence Detector (ket hop danh sach uncalled that tu V11)
+        local missingEv=timed("missingEvidence",function()
+            local zoneGaps={}
+            if type(heatmap)=="table" and type(heatmap.zones)=="table" then
+                for _,z in ipairs(heatmap.zones) do
+                    if (z.neverCalled or 0)>0 then zoneGaps[#zoneGaps+1]={zone=z.zone,neverCalled=z.neverCalled,total=z.total,coveragePct=z.coveragePct} end
+                end
+            end
+            local lowEv={}
+            for _,card in ipairs(type(dossier)=="table" and type(dossier.cards)=="table" and dossier.cards or {}) do
+                if (card.measured or 0)==0 or (card.calls or 0)<=1 then
+                    lowEv[#lowEv+1]={remote=card.remote,calls=card.calls,measured=card.measured,role=card.role and card.role.role}
+                end
+            end
+            return {schema="RUM_INSIGHT_MISSING_EVIDENCE_V1",zoneGaps=zoneGaps,lowEvidenceRemotes=cap(lowEv,150),
+                neverCalledRemotesCount=#uncalled,neverCalledRemotes=cap(uncalled,150)}
+        end)
+
+        -- 10) Data Quality Gate Report (0-100 ngay trong luc xuat)
+        local qualityGate=timed("dataQualityGate",function()
+            local score,reasons=100,{}
+            if type(dataIntegrity)=="table" then
+                if dataIntegrity.verdict=="SIGNIFICANT_RAW_LOSS" then score=score-50;reasons[#reasons+1]="Data_Integrity: SIGNIFICANT_RAW_LOSS"
+                elseif dataIntegrity.verdict=="MINOR_RAW_LOSS" then score=score-15;reasons[#reasons+1]="Data_Integrity: MINOR_RAW_LOSS"
+                elseif dataIntegrity.verdict=="SUMMARY_ONLY_INCOMPLETE" then score=score-25;reasons[#reasons+1]="Data_Integrity: SUMMARY_ONLY_INCOMPLETE" end
+            end
+            if type(dossier)=="table" and (dossier.omittedRemotes or 0)>0 then
+                score=score-5;reasons[#reasons+1]="Remote_Dossier bỏ qua "..tostring(dossier.omittedRemotes).." remote"
+            end
+            if #analysisErrors>0 then
+                score=score-math.min(30,5*#analysisErrors);reasons[#reasons+1]=("Có %d lỗi phân tích phụ"):format(#analysisErrors)
+            end
+            score=math.max(0,score)
+            local verdict=score>=85 and "GOOD" or (score>=60 and "ACCEPTABLE_WITH_GAPS" or "POOR_REVIEW_BEFORE_USE")
+            return {schema="RUM_INSIGHT_DATA_QUALITY_V1",score=score,verdict=verdict,reasons=reasons}
+        end)
+
+        -- 11) World Interaction Map (tu V7.posSampler tich hop, khop chinh xac theo os.clock())
+        local worldMap=timed("worldInteractionMap",function()
+            if type(posSamples)~="table" or #posSamples==0 then
+                return {status="NO_DATA",note="Chưa có mẫu vị trí nhân vật (cần chạy FULL SCAN hoặc REC)."}
+            end
+            local CELL=20
+            local cells={}
+            local minX,maxX,minZ,maxZ=math.huge,-math.huge,math.huge,-math.huge
+            local totalDist,prev=0,nil
+            for _,s in ipairs(posSamples) do
+                local cx,cz=math.floor(s.x/CELL),math.floor(s.z/CELL)
+                local key=cx.."_"..cz
+                local cl=cells[key] or {cellX=cx,cellZ=cz,visitCount=0,firstSeen=s.t,lastSeen=s.t,remotesCalledHere={}}
+                cl.visitCount=cl.visitCount+1;cl.lastSeen=s.t;cells[key]=cl
+                if s.x<minX then minX=s.x end;if s.x>maxX then maxX=s.x end
+                if s.z<minZ then minZ=s.z end;if s.z>maxZ then maxZ=s.z end
+                if prev then
+                    local dx,dy,dz=s.x-prev.x,s.y-prev.y,s.z-prev.z
+                    totalDist=totalDist+math.sqrt(dx*dx+dy*dy+dz*dz)
+                end
+                prev=s
+            end
+            local maxGap=math.max(3,posInterval*2)
+            local function nearestByClock(targetC)
+                local lo,hi=1,#posSamples
+                while lo<hi do
+                    local mid=math.floor((lo+hi)/2)
+                    if (posSamples[mid].c or 0)<targetC then lo=mid+1 else hi=mid end
+                end
+                local best,bestD=nil,nil
+                for idx=math.max(1,lo-1),math.min(#posSamples,lo+1) do
+                    local s=posSamples[idx]
+                    local d=math.abs((s.c or 0)-targetC)
+                    if not bestD or d<bestD then best,bestD=s,d end
+                end
+                if best and bestD and bestD<=maxGap then return best end
+                return nil
+            end
+            local matched,unmatched=0,0
+            for _,c in ipairs(calls) do
+                if type(c)=="table" and c.remote and type(c.clock)=="number" then
+                    local near=nearestByClock(c.clock)
+                    if near then
+                        local key=math.floor(near.x/CELL).."_"..math.floor(near.z/CELL)
+                        local cl=cells[key]
+                        if cl then cl.remotesCalledHere[c.remote]=(cl.remotesCalledHere[c.remote] or 0)+1;matched=matched+1 end
+                    else unmatched=unmatched+1 end
+                end
+            end
+            local cellList={}
+            for _,cl in pairs(cells) do
+                local rl={}
+                for rm,n in pairs(cl.remotesCalledHere) do rl[#rl+1]={remote=rm,count=n} end
+                table.sort(rl,function(a,b) return a.count>b.count end)
+                cellList[#cellList+1]={cellX=cl.cellX,cellZ=cl.cellZ,visitCount=cl.visitCount,firstSeenUnix=cl.firstSeen,lastSeenUnix=cl.lastSeen,remotesCalledHere=cap(rl,30)}
+            end
+            table.sort(cellList,function(a,b) return a.visitCount>b.visitCount end)
+            return {schema="RUM_INSIGHT_WORLD_INTERACTION_MAP_V1",cellSizeStuds=CELL,cells=cap(cellList,250),
+                totalDistanceTraveled=r2(totalDist),boundingBox={minX=r2(minX),maxX=r2(maxX),minZ=r2(minZ),maxZ=r2(maxZ)},
+                sampleCount=#posSamples,matchedCalls=matched,unmatchedCalls=unmatched,
+                note="Vị trí nhân vật tự động ghi bởi V11 (mỗi "..posInterval.."s) và ghép trực tiếp theo os.clock() (chính xác hơn os.time())."}
+        end)
+
+        -- 12) False Positive / False Negative Audit
+        local fpFnAudit=timed("falsePosNegAudit",function()
+            local fp,fn={}, {}
+            if type(verifier)=="table" and type(verifier.functions)=="table" then
+                for _,v in ipairs(verifier.functions) do
+                    local lc=lcByR[v.remote]
+                    if v.verdict=="VERIFIED_WORKING" and contraSet[v.remote] then
+                        fp[#fp+1]={remote=v.remote,reason="Đánh dấu VERIFIED_WORKING nhưng có mâu thuẫn trong Contradiction_Report."}
+                    end
+                    if v.verdict=="VERIFIED_WORKING" and lc and lc.total>=5 and (lc.failed/lc.total)>0.5 then
+                        fp[#fp+1]={remote=v.remote,reason=("Đánh dấu VERIFIED_WORKING nhưng %d/%d lần Action_Lifecycle thất bại."):format(lc.failed,lc.total)}
+                    end
+                    if (v.verdict=="INSUFFICIENT_SAMPLES" or v.verdict=="VERIFIED_FAILING" or v.verdict=="UNVERIFIED") and lc and lc.total>=8 and (lc.completed/lc.total)>=0.85 and not contraSet[v.remote] then
+                        fn[#fn+1]={remote=v.remote,reason=("Đánh dấu '%s' nhưng %d/%d lần Action_Lifecycle hoàn tất OK và không mâu thuẫn."):format(tostring(v.verdict),lc.completed,lc.total)}
+                    end
+                end
+            end
+            return {schema="RUM_INSIGHT_FALSE_POS_NEG_AUDIT_V1",falsePositiveCandidates=fp,falseNegativeCandidates=fn}
+        end)
+
+        -- 13) Transaction Integrity (remote economy goi >=3 lan nhung co lan khong doi state)
+        local txIntegrity=timed("transactionIntegrity",function()
+            local byEcon={}
+            for _,c in ipairs(calls) do
+                if type(c)=="table" and c.remote and c.observed and semCat(c.remote)=="economy" then
+                    local g=byEcon[c.remote] or {calls=0,noChange=0,changed=0}
+                    g.calls=g.calls+1
+                    if c.outcome=="no_change" then g.noChange=g.noChange+1 elseif c.outcome=="state_changed" then g.changed=g.changed+1 end
+                    byEcon[c.remote]=g
+                end
+            end
+            local flagged={}
+            for rm,g in pairs(byEcon) do
+                if g.calls>=3 and g.noChange>0 then
+                    flagged[#flagged+1]={remote=rm,calls=g.calls,noChangeCalls=g.noChange,stateChangedCalls=g.changed,
+                        concern="Remote nhóm economy có lần gọi không ghi nhận đổi state phía client — cần kiểm tra tránh trừ tài nguyên mà không nhận vật phẩm."}
+                end
+            end
+            table.sort(flagged,function(a,b) return a.noChangeCalls>b.noChangeCalls end)
+            return {schema="RUM_INSIGHT_TRANSACTION_INTEGRITY_V1",flaggedRemotes=flagged,totalFlagged=#flagged}
+        end)
+
+        -- 14) Report Consistency Validator
+        local consistency=timed("reportConsistency",function()
+            local issues={}
+            local dossierCount=type(dossier)=="table" and type(dossier.cards)=="table" and #dossier.cards or nil
+            local semCount=0
+            if type(semantic)=="table" and type(semantic.remotes)=="table" then for _ in pairs(semantic.remotes) do semCount=semCount+1 end end
+            if dossierCount and semCount>0 then
+                local diff=math.abs(dossierCount-semCount)
+                if diff>math.max(3,0.25*math.max(dossierCount,semCount)) then
+                    issues[#issues+1]=("Remote_Dossier (%d) lệch Semantic_Map (%d)."):format(dossierCount,semCount)
+                end
+            end
+            local hmTotal=0
+            if type(heatmap)=="table" and type(heatmap.zones)=="table" then
+                for _,z in ipairs(heatmap.zones) do hmTotal=hmTotal+(tonumber(z.total) or 0) end
+            end
+            if hmTotal>0 and dossierCount and hmTotal<dossierCount*0.5 then
+                issues[#issues+1]=("Tổng Coverage_Heatmap (%d) nhỏ hơn nhiều so với Remote_Dossier (%d)."):format(hmTotal,dossierCount)
+            end
+            return {schema="RUM_INSIGHT_REPORT_CONSISTENCY_V1",issues=issues,dossierRemoteCount=dossierCount,semanticRemoteCount=semCount,heatmapTotalCount=hmTotal}
+        end)
+
+        -- 15) Evidence Schema Validator + Version Compatibility
+        local schemaVal=timed("evidenceSchemaValidator",function()
+            local checks={
+                {name="Semantic_Map",data=semantic,prefix="RUM_V11_SEMANTIC_MAP"},
+                {name="Action_Lifecycle",data=lifecycle,prefix="RUM_V11_ACTION_LIFECYCLE"},
+                {name="Remote_Dossier",data=dossier,prefix="RUM_V11_REMOTE_DOSSIER"},
+                {name="Coverage_Heatmap",data=heatmap,prefix="RUM_V11_COVERAGE_HEATMAP"},
+                {name="Contradiction_Report",data=contradictions,prefix="RUM_V11_CONTRADICTION"},
+                {name="Data_Integrity",data=dataIntegrity,prefix="RUM_V11_DATA_INTEGRITY"},
+                {name="Confidence_Report",data=confidence,prefix="RUM_V11_CONFIDENCE"},
+            }
+            local rows,vers={}, {}
+            for _,ck in ipairs(checks) do
+                if type(ck.data)~="table" then rows[#rows+1]={file=ck.name,status="MISSING"}
+                else
+                    local sch=tostring(ck.data.schema or "")
+                    local ok=sch:sub(1,#ck.prefix)==ck.prefix
+                    rows[#rows+1]={file=ck.name,status=ok and "OK" or "UNEXPECTED_SCHEMA",schemaFound=sch}
+                    local v=sch:match("_V(%d+)$");if v then vers[v]=(vers[v] or 0)+1 end
+                end
+            end
+            local nv=0;for _ in pairs(vers) do nv=nv+1 end
+            return {schema="RUM_INSIGHT_EVIDENCE_SCHEMA_VALIDATOR_V1",files=rows,distinctVersions=nv,
+                versionCompatible=(nv<=1)}
+        end)
+
+        local modules={
+            gameplayLifecycle=gameplayLifecycle,inventoryIntelligence=inventoryIntel,equipmentIntelligence=equipIntel,
+            shopIntelligence=shopIntel,minigameIntelligence=minigameIntel,successVerification=successVer,
+            rarityIntelligence=rarityIntel,progressionGraph=progGraph,missingEvidence=missingEv,dataQualityGate=qualityGate,
+            worldInteractionMap=worldMap,falsePosNegAudit=fpFnAudit,transactionIntegrity=txIntegrity,
+            reportConsistency=consistency,evidenceSchemaValidator=schemaVal,
+        }
+        local summaryRows={}
+        for name,data in pairs(modules) do
+            local cnt=nil
+            for _,f in ipairs({"remotes","entries","cells","files","issues","flaggedRemotes","falsePositiveCandidates"}) do
+                if type(data[f])=="table" then cnt=#data[f];break end
+            end
+            summaryRows[#summaryRows+1]={module=name,status=data.status or "COMPUTED",itemCount=cnt,buildTimeMs=perf[name]}
+        end
+        table.sort(summaryRows,function(a,b) return a.module<b.module end)
+
+        modules.schema="RUM_V11_GAMEPLAY_INSIGHTS_V2"
+        modules.summary=summaryRows
+        modules.note="Tích hợp trực tiếp vào V11 (chạy tự động khi bấm FULL SCAN). Các mục V11 đã có bản mạnh hơn (V9 Economy, V9 Progression, Dependency_Report, Failure_Analysis, RateLimit, Dynamic_Content, Baseline, writeVerified, redactText, RUM.Tests) được giữ nguyên từ lõi V11."
+        return modules
+    end
+
+    -- Tao san script Server Verification Helper (cho chu game dan vao ServerScriptService trong Roblox Studio)
+    -- Tu dong dien truoc WATCH_LIST va WATCH_ATTRIBUTES tu du lieu da quan sat trong phien!
+    function IN.generateServerHelper(dossier,stateChanges)
+        local watchRemotes,seenR={}, {}
+        for _,card in ipairs(type(dossier)=="table" and type(dossier.cards)=="table" and dossier.cards or {}) do
+            local nm=lastSeg(tostring(card.remote or ""))
+            if nm~="" and not seenR[nm] and #watchRemotes<15 then
+                seenR[nm]=true
+                watchRemotes[#watchRemotes+1]=string.format("    %q,",nm)
+            end
+        end
+        local watchAttrs,seenA={}, {}
+        for _,row in ipairs(type(stateChanges)=="table" and type(stateChanges.byKeyFrequency)=="table" and stateChanges.byKeyFrequency or {}) do
+            local k=tostring(row.key or "")
+            local attr=k:match("^PlayerAttr%.(.+)$") or k:match("^leaderstats%.(.+)$") or k:match("^CharAttr%.(.+)$")
+            if attr and not seenA[attr] and #watchAttrs<12 then
+                seenA[attr]=true
+                watchAttrs[#watchAttrs+1]=string.format("    %q,",attr)
+            end
+        end
+        local rBlock=#watchRemotes>0 and table.concat(watchRemotes,"\n") or '    -- "RemoteNameHere",'
+        local aBlock=#watchAttrs>0 and table.concat(watchAttrs,"\n") or '    -- "Coins", "Level",'
+        return table.concat({
+            "-- ============================================================================",
+            "-- RUM SERVER VERIFICATION HELPER (tu dong sinh tu V11 FULL SCAN)",
+            "-- CHI DANH CHO CHU GAME: dan vao 1 Script trong ServerScriptService (Roblox Studio).",
+            "-- KHONG chay tren client/executor. Dung de doi chieu su that phia server voi gia thuyet V11.",
+            "-- ============================================================================",
+            "local ReplicatedStorage = game:GetService(\"ReplicatedStorage\")",
+            "local HttpService = game:GetService(\"HttpService\")",
+            "",
+            "local WATCH_LIST = {",
+            rBlock,
+            "}",
+            "local WATCH_ATTRIBUTES = {",
+            aBlock,
+            "}",
+            "local SAVE_TO_DATASTORE = false",
+            "local DATASTORE_NAME = \"RUM_ServerVerificationLog\"",
+            "",
+            "local DataStoreService = SAVE_TO_DATASTORE and game:GetService(\"DataStoreService\") or nil",
+            "local store = DataStoreService and DataStoreService:GetDataStore(DATASTORE_NAME) or nil",
+            "",
+            "local function snapshotAttributes(player)",
+            "    local out = {}",
+            "    for _, attrName in ipairs(WATCH_ATTRIBUTES) do out[attrName] = player:GetAttribute(attrName) end",
+            "    return out",
+            "end",
+            "",
+            "local function logEntry(entry)",
+            "    entry.serverTime = os.time()",
+            "    local ok, text = pcall(function() return HttpService:JSONEncode(entry) end)",
+            "    print(\"[RUM Server Verify] \" .. (ok and text or tostring(entry)))",
+            "    if store then",
+            "        task.spawn(function()",
+            "            local key = tostring(entry.remote) .. \"_\" .. tostring(entry.serverTime) .. \"_\" .. tostring(entry.player or \"?\")",
+            "            pcall(function() store:SetAsync(key, entry) end)",
+            "        end)",
+            "    end",
+            "end",
+            "",
+            "local remotesFolder = ReplicatedStorage:FindFirstChild(\"Remotes\") or ReplicatedStorage",
+            "for _, remoteName in ipairs(WATCH_LIST) do",
+            "    local inst = remotesFolder:FindFirstChild(remoteName, true)",
+            "    if inst and inst:IsA(\"RemoteEvent\") then",
+            "        inst.OnServerEvent:Connect(function(player, ...)",
+            "            local before = snapshotAttributes(player)",
+            "            local args = {...}",
+            "            task.defer(function()",
+            "                local after = snapshotAttributes(player)",
+            "                local changed = {}",
+            "                for _, attrName in ipairs(WATCH_ATTRIBUTES) do",
+            "                    if before[attrName] ~= after[attrName] then changed[attrName] = {before = before[attrName], after = after[attrName]} end",
+            "                end",
+            "                logEntry({remote = remoteName, player = player.Name, userId = player.UserId, argsReceivedByServer = args, attributesChanged = changed})",
+            "            end)",
+            "        end)",
+            "        print(\"[RUM Server Verify] Dang theo doi RemoteEvent: \" .. remoteName)",
+            "    elseif inst and inst:IsA(\"RemoteFunction\") then",
+            "        local original = inst.OnServerInvoke",
+            "        inst.OnServerInvoke = function(player, ...)",
+            "            local before = snapshotAttributes(player)",
+            "            local result = original and original(player, ...)",
+            "            local after = snapshotAttributes(player)",
+            "            local changed = {}",
+            "            for _, attrName in ipairs(WATCH_ATTRIBUTES) do",
+            "                if before[attrName] ~= after[attrName] then changed[attrName] = {before = before[attrName], after = after[attrName]} end",
+            "            end",
+            "            logEntry({remote = remoteName, player = player.Name, userId = player.UserId, argsReceivedByServer = {...}, serverReturnValue = result, attributesChanged = changed})",
+            "            return result",
+            "        end",
+            "        print(\"[RUM Server Verify] Dang theo doi RemoteFunction: \" .. remoteName)",
+            "    else",
+            "        warn(\"[RUM Server Verify] Khong tim thay remote: \" .. remoteName)",
+            "    end",
+            "end",
+            ""
+        },"\n")
+    end
+end
+
 return IN
 end)()
 
@@ -22147,8 +22809,17 @@ do
                 if okM then
                     local mdName=RUM.Storage.exportPath(base.."_12_AI_REPORT.md")
                     RUM.Storage.writeStrict(mdName,md)
-                    files[#files+1]={file=mdName,bytes=#md,verification="written_not_checked"}
-                    unverified=unverified+1
+                    local ver="written_not_checked"
+                    if type(readfile)=="function" then
+                        local back=readfile(mdName)
+                        if type(back)~="string" or #back~=#md then error("Readback mismatch: "..mdName) end
+                        ver="size_checked"
+                    elseif type(isfile)=="function" then
+                        if not isfile(mdName) then error("File missing after write: "..mdName) end
+                        ver="existence_only"
+                    end
+                    if ver~="size_checked" then unverified=unverified+1 end
+                    files[#files+1]={file=mdName,bytes=#md,verification=ver}
                 end
             else
                 log("ERROR","AI report: "..tostring(ai))
@@ -22228,6 +22899,7 @@ do
         if not r then return end
         rec.recorder=nil;rec.active=false;rec.finalizing=true
         pcall(RUM.V11.segEnd,"rec")
+        pcall(V7.stopPosSampler)
         recBtn.Text="● REC";recBtn.BackgroundColor3=PALETTE.blue
         local okF,seg=pcall(r.finish)
         local addedEvents=0
@@ -22308,6 +22980,7 @@ do
         end
         rec.recorder=r;rec.active=true
         pcall(RUM.V11.segStart,"rec")
+        pcall(V7.startPosSampler)
         pcall(V9.ptStart,r,V9.sessionNameProvider and V9.sessionNameProvider() or nil)
         V7.setRawCap(8000)
         recBtn.BackgroundColor3=PALETTE.red
@@ -22338,7 +23011,28 @@ do
         info=info or {}
         local verify=info.verify
         fsStep("verify","Xác minh ghi (đọc lại tệp)",verify and verify.status=="VERIFIED" and "done" or "failed",verify and (verify.status..((verify.reasons and verify.reasons[1]) and (": "..tostring(verify.reasons[1].detail)) or "")) or "không chạy")
-        fsStep("analysis","Tự phân tích",info.analysis and "done" or "failed",info.skipped and "bận, bỏ qua" or (info.err or ""))
+        fsStep("analysis","Tự phân tích (V9 + Deep + Intel)",info.analysis and "done" or "failed",info.skipped and "bận, bỏ qua" or (info.err or ""))
+        -- Tu dong chay TOAN BO xuat file (V11 + Gameplay Insights + Server Helper + Master DB + Unified + AI Report + Scan JSON) ngay trong FULL SCAN
+        fsStep("export_all","Xuất toàn bộ (V11 + Insights + Master + AI)","running","")
+        fsRefresh()
+        local expOk,expTotal=0,0
+        if not closed and not RUM.V11.exporting then
+            RUM.V11.exporting=true
+            RUM.Scanner.selectAll()
+            local okE,resE=pcall(RUM.Scanner.runSelected,function() while busy and not closed do task.wait(0.25) end end,
+                function(id,label) RUM.Scanner.setStage("fullscan export: "..id);updateStatus("FULL SCAN — đang xuất: "..label.."...") end)
+            RUM.V11.exporting=false
+            RUM.Scanner.setStage("idle")
+            if okE and type(resE)=="table" then
+                expTotal=#resE
+                for _,r in ipairs(resE) do
+                    if r.ok then expOk=expOk+1;log("INFO","FULL SCAN Export "..r.id..": OK "..r.note)
+                    else log("WARN","FULL SCAN Export "..r.id..": "..r.note) end
+                end
+            end
+            pcall(RUM.State.request,true)
+        end
+        fsStep("export_all","Xuất toàn bộ (V11 + Insights + Master + AI)",(expTotal>0 and expOk>0) and "done" or "failed",("%d/%d mục vào %s/"):format(expOk,expTotal,RUM.Storage.folderName))
         local u=V9.last and V9.last.unified
         local it=u and u.intel or {}
         local okR,text,complete=pcall(RUM.Intel.fullReport,{steps=fs.steps,verify=verify,disk=it.disk,intel=it,place=game.PlaceId,session=V7.sessionId,seconds=os.clock()-(fs.startedAt or os.clock())})
@@ -22348,8 +23042,8 @@ do
         fsStep("report","Tổng hợp báo cáo",okW and "done" or "failed",okW and name or tostring(errW))
         fs.phase="idle";fs.complete=(okR and complete and okW) and true or false;fs.reportFile=okW and name or nil;fs.reportText=okR and text or nil
         fsBtn.Text="FULL SCAN";fsBtn.BackgroundColor3=PALETTE.amber
-        if fs.complete then updateStatus("FULL SCAN HOÀN TẤT. Báo cáo: "..name)
-        else updateStatus("FULL SCAN xong nhưng CHƯA HOÀN TẤT/CHƯA XÁC MINH ("..tostring(verify and verify.status or "?").."). Xem thẻ FULL SCAN và báo cáo.",true) end
+        if fs.complete then updateStatus(("FULL SCAN HOÀN TẤT (%d/%d mục xuất vào %s/). Báo cáo: %s"):format(expOk,expTotal,RUM.Storage.folderName,name))
+        else updateStatus(("FULL SCAN xong (%d/%d mục xuất) nhưng CHƯA XÁC MINH ĐỦ (%s). Xem thẻ FULL SCAN."):format(expOk,expTotal,tostring(verify and verify.status or "?")),true) end
         log(fs.complete and "INFO" or "WARN","FULL SCAN: "..(fs.complete and "hoàn tất" or "chưa hoàn tất/chưa xác minh"))
         fsRefresh()
     end
@@ -23439,6 +24133,16 @@ do
         local redaction={enabled=V.redactExport==true,total=redTotal,perFile=redPer,method="heuristic: cookie .ROBLOSECURITY, email, Bearer, khóa JSON password/token/secret/apikey/authorization/cookie/sessionid/accesskey, mẫu API key",
             note=V.redactExport and "Dữ liệu xuất đã được che. Nhật ký thô trên đĩa (RUM_MASTER_..._REMOTE_RAW.jsonl) KHÔNG bị che." or "Che dữ liệu đang TẮT: tệp xuất giữ nguyên giá trị."}
         put({key="Data_Integrity.json",kind="json",data=dataIntegrity})
+        local okGI,gameplayInsights=pcall(IN.gameplayInsights,{semantic=c.semantic,lifecycle=c.lifecycle,stateChanges=c.stateChanges,dossier=c.dossier,verifier=c.verifier,heatmap=c.heatmap,confidence=c.confidence,contradictions=c.contradictions,calls=c.calls,uncalled=c.unc,dataIntegrity=dataIntegrity,analysisErrors=c.analysisErrors,posSamples=V7.posSampler.samples,posInterval=V7.posSampler.interval})
+        if not okGI or type(gameplayInsights)~="table" then gameplayInsights={schema="RUM_V11_GAMEPLAY_INSIGHTS_V2",status="ERROR",error=tostring(gameplayInsights):sub(1,120)} end
+        put({key="Gameplay_Insights.json",kind="json",data=gameplayInsights})
+        if #V7.posSampler.samples>0 then
+            put({key="Position_Samples.json",kind="json",data={schema="RUM_WORLD_POSITION_SAMPLES_V1",intervalSeconds=V7.posSampler.interval,startedAtUnix=V7.posSampler.startedAtUnix,count=#V7.posSampler.samples,samples=V7.posSampler.samples}})
+        end
+        local okSH,serverHelperSrc=pcall(IN.generateServerHelper,c.dossier,c.stateChanges)
+        if okSH and type(serverHelperSrc)=="string" then
+            put({key="Server_Verification_Helper.lua",kind="text",text=serverHelperSrc})
+        end
         local second={
             {key="Capture_Diagnostics.json",kind="json",data=IN.v11Diagnostics({session=sid,captureReport=cr,disk=dst,verify=ver,compat=envCompat,exportFailures=(V.exportFailures or 0)+encFail,completeness=completeness,benchmark=bench.live,clockSync=clk,analysisErrors=c.analysisErrors})},
         }
@@ -23448,7 +24152,7 @@ do
             counts={callsTotal=#calls,rawLines=#lines,rawEvents=rawStats.events,remotesKnown=#c.known,remotesNeverCalled=#c.unc,encodeFailures=encFail,rawParts=#rawSpecs,dossierRemotes=c.dossier and c.dossier.remotes,dependencyEdges=c.deps and c.deps.edgeTotal,csvRedactions=csvRed,compactDedupedEvents=argDedup,
                 actions=c.actionLog and c.actionLog.total,uiIntervals=c.uiLife and c.uiLife.total,stateChanges=c.stateChanges and #(c.stateChanges.changes or {}),failingRemotes=c.failures and #(c.failures.remotes or {}),verifiedWorking=c.verifier and c.verifier.summary and c.verifier.summary.VERIFIED_WORKING,
                 noisyStateKeys=c.stateChanges and c.stateChanges.noisyKeysCount,contradictionsFound=c.contradictions and c.contradictions.total,
-                dynamicNewRemotes=c.dynamic and c.dynamic.newRemotesCalledMidSession and #c.dynamic.newRemotesCalledMidSession,dataIntegrityVerdict=dataIntegrity.verdict}})}
+                dynamicNewRemotes=c.dynamic and c.dynamic.newRemotesCalledMidSession and #c.dynamic.newRemotesCalledMidSession,dataIntegrityVerdict=dataIntegrity.verdict,insightsQualityVerdict=gameplayInsights and gameplayInsights.dataQualityGate and gameplayInsights.dataQualityGate.verdict,insightsQualityScore=gameplayInsights and gameplayInsights.dataQualityGate and gameplayInsights.dataQualityGate.score}})}
         put(fullSpec)
         V.lastExport={at=U.utc(),files=files,ok=#bad==0,completeness=completeness,benchmark=bench,reference=c.refCmp,redaction=redaction,behavior=c.behavior.summary,dossier=c.dossier,clock=clk,functionVerification=c.verifier and c.verifier.summary,actionsCount=c.actionLog and c.actionLog.total}
         if #bad>0 then
