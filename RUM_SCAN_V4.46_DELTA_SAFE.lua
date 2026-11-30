@@ -903,6 +903,7 @@ function V11.loadFuzzAllow()
     local cfg={
         remotes={},
         allowAll=true,
+        strictAuthRequired=false,
         count=0,
         maxVariants=6,
         spacing=1.5,
@@ -937,6 +938,7 @@ function V11.loadFuzzAllow()
             if d.maxSideEffectKeys then cfg.maxSideEffectKeys=math.min(16,math.max(1,tonumber(d.maxSideEffectKeys) or 8)) end
             if d.maxConsecutiveErrors then cfg.maxConsecutiveErrors=math.min(6,math.max(1,tonumber(d.maxConsecutiveErrors) or 2)) end
             if d.autoRecovery~=nil then cfg.autoRecovery=(d.autoRecovery~=false) end
+            if d.strictAuthRequired~=nil then cfg.strictAuthRequired=(d.strictAuthRequired==true) end
             if type(d.dataset)=="table" then cfg.customDataset=d.dataset end
         end
     end
@@ -1471,7 +1473,7 @@ local brand=create("Frame",header,{Position=UDim2.fromOffset(16,15),Size=UDim2.f
 corner(brand,9)
 textLabel(brand,"R",UDim2.fromScale(0,0),UDim2.fromScale(1,1),{TextSize=20,Font=Enum.Font.GothamBold,TextXAlignment=Enum.TextXAlignment.Center})
 textLabel(header,"RUM / Gameplay Scanner",UDim2.fromOffset(60,11),UDim2.new(1,-260,0,25),{Font=Enum.Font.GothamBold,TextSize=19})
-textLabel(header,"RUM V4.46 DELTA-SAFE · V4.11 Passive + V4.44 Burst/Fuzz/CORE + Hardened",UDim2.fromOffset(61,35),UDim2.new(1,-260,0,17),{TextSize=11,TextColor3=PALETTE.muted})
+textLabel(header,"RUM V4.48 COMPLETE FINAL · Full QA/CAP/GP/FKM12/ZIP · Delta-Safe",UDim2.fromOffset(61,35),UDim2.new(1,-260,0,17),{TextSize=11,TextColor3=PALETTE.muted})
 local closeBtn=button(header,"×",UDim2.new(1,-46,0,16),UDim2.fromOffset(30,30),PALETTE.subpanel)
 closeBtn.TextSize=20
 local scanPanel=create("Frame",main,{Position=UDim2.fromOffset(16,64),Size=UDim2.new(1,-32,0,64),BackgroundColor3=PALETTE.panel,BorderSizePixel=0})
@@ -8915,6 +8917,16 @@ end
 -- Section 04 + 06: Merge valid Authorized QA Fuzz findings into Master Database (isolated from natural playtest)
 function M.mergeFuzzResult(db,fuzzRep)
     if type(db)~="table" or type(fuzzRep)~="table" or type(fuzzRep.remote)~="string" then return false end
+    local isMockRun = (fuzzRep.evidenceOrigin == "SIMULATED_MOCK") or (fuzzRep.mode == "MOCK_SIMULATED")
+    if isMockRun then
+        db.fuzzMockObservations = db.fuzzMockObservations or {}
+        db.fuzzMockObservations[fuzzRep.remote] = {
+            remote = fuzzRep.remote, session = fuzzRep.session, atUtc = fuzzRep.utc or utc(),
+            provenance = "SIMULATED_MOCK", executed = fuzzRep.executed or 0, okCount = fuzzRep.okCount or 0,
+            qualityGate = fuzzRep.qualityGate and fuzzRep.qualityGate.status or "UNKNOWN",
+        }
+        return true, db.fuzzMockObservations[fuzzRep.remote]
+    end
     db.fuzzObservations=db.fuzzObservations or {}
     local validVariants={}
     for _,vr in ipairs(fuzzRep.results or {}) do
@@ -21484,9 +21496,12 @@ do
         for _,sc in ipairs(cur.subCommands or {}) do curSubs[sc]=true end
 
         local diff={schema="RUM_V11_SESSION_REGRESSION_DIFF_V1",placeId=game.PlaceId,currentSession=cur.session}
+        if type(prev)=="table" and tostring(prev.placeId)==tostring(game.PlaceId) then
+            diff.previousBaseline=prev
+        end
         if type(prev)~="table" or (prev.schema~="RUM_V11_SESSION_BASELINE_V1" and prev.schema~="RUM_V11_SESSION_BASELINE_V2") or tostring(prev.placeId)~=tostring(game.PlaceId) or prev.session==cur.session then
-            diff.status="BASELINE_ESTABLISHED"
-            diff.note="Chưa có phiên trước cho Place ID này; đã lưu phiên hiện tại làm mốc so sánh cho lần FULL SCAN kế tiếp."
+            diff.status=(type(prev)=="table" and prev.session==cur.session) and "SAME_SESSION_REEXPORT" or "BASELINE_ESTABLISHED"
+            diff.note=(diff.status=="SAME_SESSION_REEXPORT") and "Xuất lại trong cùng phiên; giữ nguyên mốc phiên trước để tránh đếm trùng." or "Chưa có phiên trước cho Place ID này; đã lưu phiên hiện tại làm mốc so sánh cho lần FULL SCAN kế tiếp."
         else
             local prevRemotes,prevSubs={}, {}
             for _,rm in ipairs(prev.calledRemotes or {}) do prevRemotes[rm]=true end
@@ -21512,6 +21527,7 @@ do
                 qualityScoreDelta=dlt(cur.qualityScore,prev.qualityScore),
                 avgFpsDelta=dlt(cur.avgFps,prev.avgFps),
                 luaMemPeakDeltaMB=dlt(cur.luaMemPeakMB,prev.luaMemPeakMB),
+                exportMsDelta=dlt(cur.exportMs,prev.exportMs),
             }
             local alerts={}
             if type(prev.callsTotal)=="number" and prev.callsTotal>=20 and type(cur.callsTotal)=="number" and cur.callsTotal<prev.callsTotal*0.75 then
@@ -21522,6 +21538,9 @@ do
             end
             if type(prev.luaMemPeakMB)=="number" and prev.luaMemPeakMB>10 and type(cur.luaMemPeakMB)=="number" and cur.luaMemPeakMB>prev.luaMemPeakMB*1.35 then
                 alerts[#alerts+1]=("RAM Lua tăng bất thường: %.1f MB -> %.1f MB"):format(prev.luaMemPeakMB,cur.luaMemPeakMB)
+            end
+            if type(prev.exportMs)=="number" and prev.exportMs>=500 and type(cur.exportMs)=="number" and cur.exportMs>prev.exportMs*1.5 then
+                alerts[#alerts+1]=("Thời gian phân tích/xuất tăng mạnh: %.0f ms -> %.0f ms"):format(prev.exportMs,cur.exportMs)
             end
             diff.regressionDetected=(#alerts>0)
             diff.regressionAlerts=alerts
@@ -21536,8 +21555,12 @@ do
             session=cur.session,
             savedAtUtc=RUM.Util.utc(),
             calledRemotes=cap(cur.calledRemotes or {},400),
+            remoteSet=curRemotes,
             subCommands=cap(cur.subCommands or {},400),
             callsTotal=cur.callsTotal,
+            mechanicsCount=cur.mechanicsCount,
+            fuzzRunsCount=cur.fuzzRunsCount,
+            exportMs=cur.exportMs,
             calledCoveragePct=cur.calledCoveragePct,
             actionsTotal=cur.actionsTotal,
             lifecyclesTotal=cur.lifecyclesTotal,
@@ -22503,7 +22526,8 @@ do
             local dId="struct:"..st.module..":"..st.tableName
             addNode(dId,"DataStruct",st.tableName,{kind=st.kind,entities=st.entityCount})
         end
-        for _,uc in ipairs(type(ctx.uncalled)=="table" and ctx.uncalled or {}) do
+        -- FIX-01: tham so ham la `inp`, khong phai `ctx` (truoc day gay crash nil.uncalled va day AI_Handoff sang PARTIAL_FALLBACK)
+        for _,uc in ipairs(type(inp.uncalled)=="table" and inp.uncalled or {}) do
             if #kgNodes<395 and type(uc)=="string" then
                 local uId="unk:"..uc
                 addNode(uId,"UnknownGap",lastSeg(uc),{status="UNKNOWN_UNCALLED_REMOTE",path=uc})
@@ -25887,9 +25911,17 @@ do
     local function classifyFunctionMultiSignal(rec)
         local nm=aLow(rec.remote)
         local sub=aLow(rec.subCommand)
-        local ui=aLow(table.concat(rec.triggers or {}," "))
-        local src=aLow(table.concat(rec.sourceSnippets or {}," "))
-        local argTxt=aLow(table.concat(rec.argLiterals or {}," "))
+        local function safeJoin(arr,sep)
+            local o={}
+            for _,x in ipairs(type(arr)=="table" and arr or {}) do
+                if type(x)=="string" or type(x)=="number" then o[#o+1]=tostring(x)
+                elseif type(x)=="table" then o[#o+1]=tostring(x.name or x.key or x.label or x.path or x.remote or "") end
+            end
+            return table.concat(o,sep or " ")
+        end
+        local ui=aLow(safeJoin(rec.triggers," "))
+        local src=aLow(safeJoin(rec.sourceSnippets," "))
+        local argTxt=aLow(safeJoin(rec.argLiterals," "))
         local diffKeys=rec.stateKeys or {}
         local decCur,incCur,incItem,decItem,progReset=false,false,false,false,false
         for _,dk in ipairs(diffKeys) do
@@ -27548,7 +27580,10 @@ do
             for k in pairs(stateKeys) do skArr[#skArr + 1] = k end
             local subs = type(card.subCommands) == "table" and card.subCommands or {}
             local subNames = {}
-            for _, sc in ipairs(subs) do if sc.subCommand then subNames[#subNames + 1] = sc.subCommand end end
+            for _, sc in ipairs(subs) do
+                if type(sc) == "table" and sc.subCommand ~= nil then subNames[#subNames + 1] = tostring(sc.subCommand)
+                elseif type(sc) == "string" then subNames[#subNames + 1] = sc end
+            end
 
             local cls = IN.classifyGameplayBehavior({
                 remote = rm,
@@ -27766,7 +27801,111 @@ do
                         cooldown = (mc and mc.cooldown and mc.cooldown.status == "candidate") and mc.cooldown or card.rateLimit,
                         medianLatencySec = card.latency and card.latency.median or nil,
                     },
-                    successCriteria = succ and succ.criteria or ((#(card.stateKeysChanged or {}) > 0) and ("state_delta:" .. table.concat(card.stateKeysChanged, ",")) or "server_ack_or_notice"),
+                    -- FIX-03: card.stateKeysChanged chua bang {name=..., count=...}, chuan hoa sang chuoi truoc khi table.concat
+                    successCriteria = succ and succ.criteria or ((function()
+                        local skList = {}
+                        for _, sk in ipairs(type(card.stateKeysChanged) == "table" and card.stateKeysChanged or {}) do
+                            if type(sk) == "table" then skList[#skList + 1] = tostring(sk.name or sk.key or "?")
+                            else skList[#skList + 1] = tostring(sk) end
+                        end
+                        return (#skList > 0) and ("state_delta:" .. table.concat(skList, ",")) or "server_ack_or_notice"
+                    end)()),
+                    -- V4.47 FUNCTION KNOWLEDGE MODEL (12 thanh phan thong nhat; khong tu suy dien: thieu bang chung => "UNKNOWN")
+                    knowledgeModel = (function()
+                        local skStrs = {}
+                        for _, sk in ipairs(type(card.stateKeysChanged) == "table" and card.stateKeysChanged or {}) do
+                            skStrs[#skStrs + 1] = (type(sk) == "table") and tostring(sk.name or sk.key or "?") or tostring(sk)
+                        end
+                        local coCats = (type(insights.subMechanics) == "table" and type(insights.subMechanics.remoteToCategories) == "table" and insights.subMechanics.remoteToCategories[rm]) or {}
+                        local reqHyp = (type(insights.subMechanics) == "table" and type(insights.subMechanics.requirednessHypothesis) == "table" and insights.subMechanics.requirednessHypothesis[dom]) or "UNKNOWN"
+                        local isPrimary = (#skStrs > 0 or #respList > 0 or (card.calls or 0) >= 3)
+                        local hierarchyRole = (card.role and card.role.role == "heartbeat_or_telemetry") and "SYSTEM_SUPPORT" or ((#subNames > 0 or isPrimary) and "PRIMARY_FUNCTION" or "SUB_MECHANIC_CANDIDATE")
+                        local preconds = req and req.conditions or (mc and mc.failureConditions or (card.stateConditions or {}))
+                        local hasOfficialRule = (rule ~= nil or offRule11 ~= nil)
+                        local trList = (stTr and type(stTr.stateTransitions) == "table") and stTr.stateTransitions or {}
+                        local failList = (fl and type(fl.causeBreakdown) == "table" and next(fl.causeBreakdown) ~= nil) and fl.causeBreakdown or "UNKNOWN"
+                        local depList = (type(card.dependsOn) == "table" and #card.dependsOn > 0) and card.dependsOn or "UNKNOWN"
+                        local evRefs = {
+                            { file = "Remote_Dossier.json", remote = rm, remoteId = card.remoteId, calls = card.calls or 0, measured = card.measured or 0 },
+                        }
+                        if rule then evRefs[#evRefs + 1] = { file = "RUM_Rules_" .. tostring(game.PlaceId) .. ".json", ruleId = rule.id, verdict = rule.verdict } end
+                        if offRule11 then evRefs[#evRefs + 1] = { file = "Official_Deep_Data_V11.json", officialRuleId = offRule11.id } end
+                        if fzRec then evRefs[#evRefs + 1] = { file = "MasterDB.fuzzObservations", executed = fzRec.executed, okCount = fzRec.okCount } end
+                        local verStatus = hasOfficialRule and ((rule and rule.verdict == "pass") and "VERIFIED_OFFICIAL_SPEC" or "SPEC_BOUND_CHECKED")
+                            or (hasStateProof and "CLIENT_OBSERVED_UNVERIFIED_SERVER" or "UNKNOWN")
+                        local compCrit = (succ and succ.criteria) or (#skStrs > 0 and ("state_delta:" .. table.concat(skStrs, ",")) or "UNKNOWN")
+                        return {
+                            schema = "RUM_FUNCTION_KNOWLEDGE_MODEL_V1",
+                            functionIdentity = {
+                                id = "FN_" .. tostring(rm):gsub("[^%w_]", "_"),
+                                name = lastSeg(rm),
+                                remotePath = rm,
+                                method = card.method or (card.invoke and "InvokeServer" or "FireServer"),
+                                domain = (domBasis == "LEXICAL_FALLBACK_ONLY") and ("UNKNOWN_LEXICAL_CANDIDATE:" .. tostring(dom)) or dom,
+                                purpose = (cls10 and cls10.predictedFunction and domBasis ~= "LEXICAL_FALLBACK_ONLY") and cls10.predictedFunction or "UNKNOWN",
+                            },
+                            functionHierarchy = {
+                                tier = hierarchyRole,
+                                parentSystem = (domBasis == "LEXICAL_FALLBACK_ONLY") and "UNKNOWN" or dom,
+                                subFunctions = (#subNames > 0) and cap(subNames, 16) or "UNKNOWN",
+                                coOccurringSystems = (#coCats > 0) and coCats or "UNKNOWN",
+                                requirednessSignal = reqHyp,
+                            },
+                            preconditions = {
+                                officialSpecDeclared = hasOfficialRule and (preconds and #preconds > 0 and preconds or "SPEC_NO_PRECONDITIONS") or "UNKNOWN",
+                                clientObservedCandidates = (#preconds > 0) and preconds or "UNKNOWN",
+                                sourceAlignment = (al10 and al10.status) or "UNKNOWN",
+                            },
+                            stateModel = {
+                                observedStateKeys = (#skStrs > 0) and skStrs or "UNKNOWN",
+                                transitions = (#trList > 0) and cap(trList, 12) or "UNKNOWN",
+                                currencyKeys = (#currencyKeys > 0) and currencyKeys or "UNKNOWN",
+                                itemAndEquipmentKeys = (#itemKeys > 0) and itemKeys or "UNKNOWN",
+                                progressionKeys = (#progKeys > 0) and progKeys or "UNKNOWN",
+                            },
+                            lifecycle = {
+                                stageClass = (lc8 and lc8.stageClass) or (lc and lc.stageClass) or "UNKNOWN",
+                                completenessPct = (lc8 and lc8.completenessPct) or "UNKNOWN",
+                                triggers = (#trigList > 0) and trigList or "UNKNOWN",
+                                cooldown = (mc and mc.cooldown and mc.cooldown.status == "candidate") and mc.cooldown or (card.rateLimit or "UNKNOWN"),
+                            },
+                            businessRules = {
+                                verifiedRules = hasOfficialRule and { ruleId = (rule and rule.id) or (offRule11 and offRule11.id), verdict = (rule and rule.verdict) or "OFFICIAL_REGISTERED" } or "UNKNOWN",
+                                transactionFlow = (txFlow and txFlow ~= "UNKNOWN" and txFlow ~= "NONE") and txFlow or "UNKNOWN",
+                                serverRuleStatus = hasOfficialRule and "SPEC_LINKED" or "UNKNOWN",
+                            },
+                            dependencies = {
+                                upstreamSystems = depList,
+                                unlocks = (type(card.unlocks) == "table" and #card.unlocks > 0) and card.unlocks or "UNKNOWN",
+                                serverFanoutEvents = (#respList > 0) and respList or "UNKNOWN",
+                            },
+                            resultEvidence = {
+                                callsObserved = card.calls or 0,
+                                measuredCalls = card.measured or 0,
+                                naturalPlaytestCalls = natSamples,
+                                authorizedFuzzCalls = fzSamples,
+                                invokeReturnObserved = (card.invoke == true),
+                                evidenceRefs = evRefs,
+                            },
+                            errorHandling = {
+                                failureModesObserved = failList,
+                                failureBranchTested = (fl ~= nil and (fl.failureCount or 0) > 0),
+                                failureNotices = (mc and type(mc.failureNotices) == "table" and #mc.failureNotices > 0) and mc.failureNotices or "UNKNOWN",
+                            },
+                            completionCriteria = {
+                                criteria = compCrit,
+                                serverAuthoritativeSignal = (offOut11 ~= nil or #skStrs > 0 or #respList > 0),
+                            },
+                            missingKnowledge = (#missing > 0) and missing or {},
+                            verificationStatus = {
+                                status = verStatus,
+                                readiness = readiness,
+                                readinessScore = score,
+                                confidenceBreakdown = confidenceBreakdown,
+                                antiFalseInferenceClean = (#inferenceWarnings == 0),
+                            },
+                        }
+                    end)(),
                     failureModes = fl and fl.causeBreakdown or {},
                     lifecycleStageClass = lc8 and lc8.stageClass or (lc and lc.stageClass or "PARTIAL_OBSERVED"),
                     lifecycle8CompletenessPct = lc8 and lc8.completenessPct or nil,
@@ -28303,6 +28442,115 @@ do
             eng.capabilityCount = RUM.Util.count(eng.capabilities)
         end
 
+        -- V4.47: GP-09 Cross-Report Contradiction Detection + GP-10 Unified Function Knowledge Catalog + System #15 Gameplay Spec
+        local knowledgeCatalog = {}
+        local unknownLedger = {}
+        local crossContradictions = {}
+        local specFunctions = {}
+        local hierarchySummary = { PRIMARY_FUNCTION = 0, SUB_MECHANIC_CANDIDATE = 0, SYSTEM_SUPPORT = 0 }
+        local ecoCategoryBreakdown = { currency = 0, item = 0, xp = 0, resource = 0, unknown = 0 }
+
+        for _, ct in ipairs(dedupedContracts) do
+            local km = ct.knowledgeModel
+            if type(km) == "table" then
+                local tier = km.functionHierarchy and km.functionHierarchy.tier or "SUB_MECHANIC_CANDIDATE"
+                hierarchySummary[tier] = (hierarchySummary[tier] or 0) + 1
+                knowledgeCatalog[#knowledgeCatalog + 1] = {
+                    contractId = ct.contractId,
+                    remote = ct.remote,
+                    tier = tier,
+                    domain = ct.domain,
+                    readiness = ct.readiness,
+                    knowledgeModel = km,
+                }
+                if km.businessRules and km.businessRules.verifiedRules == "UNKNOWN" then
+                    unknownLedger[#unknownLedger + 1] = { remote = ct.remote, field = "businessRules.verifiedRules", status = "UNKNOWN" }
+                end
+                if km.preconditions and km.preconditions.officialSpecDeclared == "UNKNOWN" then
+                    unknownLedger[#unknownLedger + 1] = { remote = ct.remote, field = "preconditions.officialSpecDeclared", status = "UNKNOWN" }
+                end
+                if #specFunctions < 80 then
+                    specFunctions[#specFunctions + 1] = {
+                        functionId = ct.contractId,
+                        name = km.functionIdentity.name,
+                        remote = ct.remote,
+                        method = ct.method,
+                        tier = tier,
+                        domain = km.functionIdentity.domain,
+                        inputSchema = ct.inputSchema,
+                        outputSchema = ct.outputSchema,
+                        preconditions = km.preconditions,
+                        completionCriteria = km.completionCriteria,
+                        verificationStatus = km.verificationStatus.status,
+                        evidenceRefs = km.resultEvidence.evidenceRefs,
+                    }
+                end
+            end
+            local ecoSeenKeys = {}
+            local RES_KW = {"wood","stone","ore","wheat","seed","fish","food","crystal","shard","essence","timber","iron","copper","crop","fruit","berry","oil","fuel","energy","stamina","mana","material","herb","log","rock","clay","sand","coal","water"}
+            for _, _k in ipairs(ct.transactionSemantics and ct.transactionSemantics.currencyKeys or {}) do
+                ecoCategoryBreakdown.currency = ecoCategoryBreakdown.currency + 1; ecoSeenKeys[tostring(_k)] = true
+            end
+            for _, _k in ipairs(ct.itemAndEquipmentKeys or {}) do
+                ecoCategoryBreakdown.item = ecoCategoryBreakdown.item + 1; ecoSeenKeys[tostring(_k)] = true
+            end
+            for _, _k in ipairs(ct.progressionKeys or {}) do
+                ecoCategoryBreakdown.xp = ecoCategoryBreakdown.xp + 1; ecoSeenKeys[tostring(_k)] = true
+            end
+            -- GP-05: Phan loai nhom thu 4 (resource: go, da, quac, nguyen lieu, nang luong) tu tat ca stateKeysChanged
+            for _, sk in ipairs(ct.stateEvidence and ct.stateEvidence.knownObservedKeys or {}) do
+                local kn = (type(sk) == "table") and tostring(sk.name or sk.key or "") or tostring(sk)
+                if kn ~= "" and not ecoSeenKeys[kn] then
+                    local kl = kn:lower()
+                    local isRes = false
+                    for _, rw in ipairs(RES_KW) do if kl:find(rw, 1, true) then isRes = true; break end end
+                    if isRes then ecoCategoryBreakdown.resource = ecoCategoryBreakdown.resource + 1
+                    else ecoCategoryBreakdown.unknown = ecoCategoryBreakdown.unknown + 1 end
+                    ecoSeenKeys[kn] = true
+                end
+            end
+            if ct.readiness == "READY_SPEC_VERIFIED" and not ct.officialSpecBound then
+                crossContradictions[#crossContradictions + 1] = { kind = "SPEC_VERIFIED_WITHOUT_SPEC", remote = ct.remote, detail = "readiness=READY_SPEC_VERIFIED nhung officialSpecBound=false" }
+            end
+            if ct.autoFuzzProbe and (ct.autoFuzzProbe.executed or 0) > 0 and (ct.autoFuzzProbe.okCount or 0) == 0 and ct.verificationVerdict == "pass" then
+                crossContradictions[#crossContradictions + 1] = { kind = "FUZZ_FAIL_VS_RULE_PASS", remote = ct.remote, detail = "Rule bao pass nhung tat ca bien the Auto-Fuzz that bai" }
+            end
+        end
+        if type(insights.minigameIntelligence) == "table" and (insights.minigameIntelligence.totalRemotes or 0) > 0 and #(calls or {}) == 0 then
+            crossContradictions[#crossContradictions + 1] = { kind = "MINIGAME_INFERRED_ON_ZERO_CALLS", remote = "*", detail = "Co nhan minigame nhung 0 lan goi Remote thuc te" }
+        end
+
+        local gameplaySpecification = {
+            schema = "RUM_V447_GAMEPLAY_SPECIFICATION_V1",
+            session = sid,
+            placeId = game.PlaceId,
+            policy = "Chi xuat tu bang chung da quan sat / dac ta chinh thuc; moi thanh phan chua co bang chung ghi UNKNOWN.",
+            functionsTotal = #specFunctions,
+            hierarchySummary = hierarchySummary,
+            economyCategorySignals = ecoCategoryBreakdown,
+            functions = specFunctions,
+            crossReportContradictions = crossContradictions,
+            unverifiedAndUnknownCount = #unknownLedger,
+        }
+
+        local fifteenSystemsUpgradedIndex = {
+            ["01_deepFunctionDiscovery"] = { upgradedIn = "8_unifiedKnowledgeEngine.functionDiscovery", functionsDiscovered = #dedupedContracts, dormantUncalled = #uncalledList },
+            ["02_deepSubMechanic"] = { upgradedIn = "Gameplay_Insights.subMechanics+8_unifiedKnowledgeEngine", subFunctions = totalSubFuncs },
+            ["03_functionHierarchy"] = { upgradedIn = "knowledgeModel.functionHierarchy", summary = hierarchySummary },
+            ["04_gameplayLifecycle"] = { upgradedIn = "6_unifiedLifecycleAnalysis+knowledgeModel.lifecycle", tracked = #dedupedContracts },
+            ["05_stateIntelligence"] = { upgradedIn = "3_unifiedStateAnalysis+knowledgeModel.stateModel", stateChanges = ctx.stateChangesCount or 0 },
+            ["06_conditionIntelligence"] = { upgradedIn = "9_unifiedValidationEngine+knowledgeModel.preconditions", specBound = (function() local n=0; for _,c in ipairs(dedupedContracts) do if c.officialSpecBound then n=n+1 end end; return n end)() },
+            ["07_minigameIntelligence"] = { upgradedIn = "Gameplay_Insights.minigameIntelligence", status = (type(insights.minigameIntelligence)=="table" and insights.minigameIntelligence.status) or "UNKNOWN" },
+            ["08_inventoryIntelligence"] = { upgradedIn = "4_unifiedEconomyAnalysis+knowledgeModel.stateModel.itemAndEquipmentKeys", signals = ecoCategoryBreakdown.item },
+            ["09_economyIntelligence"] = { upgradedIn = "4_unifiedEconomyAnalysis+IN.economyFlowFacts", currencySignals = ecoCategoryBreakdown.currency, resourceSignals = ecoCategoryBreakdown.resource, itemSignals = ecoCategoryBreakdown.item, xpSignals = ecoCategoryBreakdown.xp },
+            ["10_progressionIntelligence"] = { upgradedIn = "5_unifiedProgressionAnalysis+V9.buildProgression", progressionSignals = ecoCategoryBreakdown.xp },
+            ["11_equipmentIntelligence"] = { upgradedIn = "Gameplay_Insights.equipmentIntelligence+knowledgeModel", itemEquipmentCount = ecoCategoryBreakdown.item },
+            ["12_rewardIntelligence"] = { upgradedIn = "4_unifiedEconomyAnalysis+Official_Deep_Data_V11.8_economy", rewardTracked = true },
+            ["13_evidenceVerification"] = { upgradedIn = "7_unifiedEvidenceEngine+knowledgeModel.resultEvidence", independentSources = ctx.independentSourceCount or 0, contradictions = #crossContradictions },
+            ["14_functionCompleteness"] = { upgradedIn = "11_unifiedHandoffEngine.functionReadiness", readinessCounts = readinessCounts, unknownFieldsCount = #unknownLedger },
+            ["15_gameplaySpecificationExport"] = { upgradedIn = "Unified_Deep_Core_Pro.gameplaySpecification", exportedFunctions = #specFunctions },
+        }
+
         return {
             schema = "RUM_V11_ADVANCED_FUNCTION_INTELLIGENCE_V4",
             coreId = "03_deepFunctionIntelligence",
@@ -28336,6 +28584,11 @@ do
             automationBlueprints = blueprints,
             missingDataTargets = missTargets,
             missingDataTargetsFull = missTargetsFull,
+            unifiedFunctionKnowledgeCatalog = knowledgeCatalog,
+            gameplaySpecification = gameplaySpecification,
+            crossReportContradictions = crossContradictions,
+            unverifiedAndUnknownLedger = cap(unknownLedger, 200),
+            fifteenSystemsUpgradedIndex = fifteenSystemsUpgradedIndex,
         }
     end
 
@@ -28531,6 +28784,11 @@ do
             capabilityIndex=advFuncIntel.capabilityIndex,
             functionContracts=advFuncIntel.functionContracts,
             functionReadinessSummary=advFuncIntel.readinessSummary,
+            unifiedFunctionKnowledgeCatalog=advFuncIntel.unifiedFunctionKnowledgeCatalog,
+            gameplaySpecification=advFuncIntel.gameplaySpecification,
+            crossReportContradictions=advFuncIntel.crossReportContradictions,
+            unverifiedAndUnknownLedger=advFuncIntel.unverifiedAndUnknownLedger,
+            fifteenSystemsUpgradedIndex=advFuncIntel.fifteenSystemsUpgradedIndex,
             sixAxisVerification=ctx.sixAxis,
             qualityGate=ctx.qualityGate,
             exportIntegrity=ctx.exportIntegrity,
@@ -28566,8 +28824,7 @@ do
         if type(proDoc) == "table" then
             handoff.coreSystems = proDoc.coreSystems
             handoff.totalDeepIntelligence = proDoc.totalDeepIntelligence
-            handoff.advancedFunctionIntelligence = proDoc.advancedFunctionIntelligence
-            handoff.functionContracts = proDoc.functionContracts
+            -- ZIP-04: Khong sao chep nguyen mang functionContractsFull/unifiedFunctionKnowledgeCatalog vao AI_Handoff_Brief de tranh trung lap; giu tom tat + con tro ve Unified_Deep_Core_Pro.json
             handoff.functionReadinessSummary = proDoc.functionReadinessSummary
             handoff.capabilityIndex = proDoc.capabilityIndex
             handoff.unifiedEngines = proDoc.unifiedEngines
@@ -28575,6 +28832,99 @@ do
             handoff.authorizedQaFuzz = proDoc.authorizedQaFuzz
             handoff.masterDbSync = proDoc.masterDbSync
             handoff.qaProSuiteV115 = proDoc.qaProSuiteV115 and proDoc.qaProSuiteV115.report or nil
+            handoff.fifteenSystemsUpgradedIndex = proDoc.fifteenSystemsUpgradedIndex
+            local kCat = type(proDoc.unifiedFunctionKnowledgeCatalog) == "table" and proDoc.unifiedFunctionKnowledgeCatalog or {}
+            local compactKnowledge = {}
+            for i = 1, math.min(40, #kCat) do
+                local it = kCat[i]
+                local km = it.knowledgeModel or {}
+                compactKnowledge[#compactKnowledge + 1] = {
+                    contractId = it.contractId,
+                    remote = it.remote,
+                    tier = it.tier,
+                    domain = it.domain,
+                    readiness = it.readiness,
+                    verificationStatus = km.verificationStatus and km.verificationStatus.status or "UNKNOWN",
+                    evidenceRefs = km.resultEvidence and km.resultEvidence.evidenceRefs or {},
+                    missingCount = km.missingKnowledge and #km.missingKnowledge or 0,
+                }
+            end
+            handoff.unifiedKnowledgeSummary = {
+                sourceFile = "Unified_Deep_Core_Pro.json",
+                sourceField = "unifiedFunctionKnowledgeCatalog",
+                specificationField = "gameplaySpecification",
+                totalFunctions = #kCat,
+                topFunctions = compactKnowledge,
+            }
+            -- ZIP-03: Doi chieu cheo day du giua 5 bao cao cot loi trong ZIP
+            local crossFileIssues = {}
+            local reportsChecked = { "Unified_Deep_Core_Pro.json", "AI_Handoff_Brief.json" }
+            local proCalls = proDoc.totalDeepIntelligence and proDoc.totalDeepIntelligence.sharedPipeline and proDoc.totalDeepIntelligence.sharedPipeline.counts and proDoc.totalDeepIntelligence.sharedPipeline.counts.calls or nil
+            if type(ctx.callsTotal) == "number" and type(proCalls) == "number" and ctx.callsTotal ~= proCalls then
+                crossFileIssues[#crossFileIssues + 1] = ("RUM_Full_Report.callsTotal(%d) ~= Unified_Deep_Core_Pro.calls(%d)"):format(ctx.callsTotal, proCalls)
+            end
+            if type(ctx.dataIntegrity) == "table" then
+                reportsChecked[#reportsChecked + 1] = "Data_Integrity.json"
+                if type(ctx.integritySuite25) == "table" then
+                    reportsChecked[#reportsChecked + 1] = "RUM_Integrity_Suite_25_Report.json"
+                    local diLost = tonumber(ctx.dataIntegrity.totalLost)
+                    local s25Lost = ctx.integritySuite25.functions and ctx.integritySuite25.functions["01_dataLossLedger"] and tonumber(ctx.integritySuite25.functions["01_dataLossLedger"].totalRecordsLost)
+                    if diLost and s25Lost and diLost ~= s25Lost then
+                        crossFileIssues[#crossFileIssues + 1] = ("Data_Integrity.totalLost(%d) ~= IntegritySuite25.totalRecordsLost(%d)"):format(diLost, s25Lost)
+                    end
+                    local s25Calls = ctx.integritySuite25.functions and ctx.integritySuite25.functions["08_rawDataReconciliation"] and tonumber(ctx.integritySuite25.functions["08_rawDataReconciliation"].ramCallsCount)
+                    if type(ctx.callsTotal) == "number" and s25Calls and ctx.callsTotal ~= s25Calls then
+                        crossFileIssues[#crossFileIssues + 1] = ("RUM_Full_Report.callsTotal(%d) ~= IntegritySuite25.ramCallsCount(%d)"):format(ctx.callsTotal, s25Calls)
+                    end
+                end
+            end
+            if type(ctx.qualityGate) == "table" then
+                reportsChecked[#reportsChecked + 1] = "Gameplay_Insights.json"
+                local proGate = proDoc.qualityGate and proDoc.qualityGate.gate
+                if proGate and ctx.qualityGate.gate and proGate ~= ctx.qualityGate.gate then
+                    crossFileIssues[#crossFileIssues + 1] = ("Gameplay_Insights.gate(%s) ~= Unified_Deep_Core_Pro.gate(%s)"):format(tostring(ctx.qualityGate.gate), tostring(proGate))
+                end
+            end
+            if type(ctx.fullReportCounts) == "table" then
+                reportsChecked[#reportsChecked + 1] = "RUM_Full_Report.json"
+                if type(ctx.fullReportCounts.callsTotal) == "number" and type(ctx.callsTotal) == "number" and ctx.fullReportCounts.callsTotal ~= ctx.callsTotal then
+                    crossFileIssues[#crossFileIssues + 1] = ("RUM_Full_Report.counts.callsTotal(%d) ~= ctx.callsTotal(%d)"):format(ctx.fullReportCounts.callsTotal, ctx.callsTotal)
+                end
+            end
+            if type(proDoc.crossReportContradictions) == "table" and #proDoc.crossReportContradictions > 0 then
+                for _, cc in ipairs(cap(proDoc.crossReportContradictions, 10)) do
+                    crossFileIssues[#crossFileIssues + 1] = tostring(cc.kind) .. ":" .. tostring(cc.remote)
+                end
+            end
+            handoff.crossFileConsistency = {
+                consistent = (#crossFileIssues == 0),
+                reportsCheckedCount = #reportsChecked,
+                reportsChecked = reportsChecked,
+                issuesCount = #crossFileIssues,
+                issues = crossFileIssues,
+            }
+            local withEvidence, withState, withSpec = 0, 0, 0
+            for _, it in ipairs(kCat) do
+                local km = it.knowledgeModel or {}
+                if km.resultEvidence and (km.resultEvidence.callsObserved or 0) > 0 then withEvidence = withEvidence + 1 end
+                if km.stateModel and km.stateModel.observedStateKeys ~= "UNKNOWN" then withState = withState + 1 end
+                if km.businessRules and km.businessRules.verifiedRules ~= "UNKNOWN" then withSpec = withSpec + 1 end
+            end
+            handoff.zipSelfSufficiencyAudit = {
+                schema = "RUM_ZIP_SELF_SUFFICIENCY_V1",
+                status = (handoff.status ~= "PARTIAL_FALLBACK" and #crossFileIssues == 0 and #kCat > 0) and "AI_READY_WITH_DECLARED_UNKNOWNS" or "NEEDS_MORE_OBSERVATION_OR_SPEC",
+                noInternalFallbackErrors = (handoff.status ~= "PARTIAL_FALLBACK"),
+                functionsCataloged = #kCat,
+                functionsWithCallEvidence = withEvidence,
+                functionsWithStateProof = withState,
+                functionsWithOfficialSpec = withSpec,
+                readOrderFile = "00_READ_FIRST.md",
+            }
+            handoff.unverifiedClaimsAndUnknowns = {
+                totalUnknownEntries = type(proDoc.unverifiedAndUnknownLedger) == "table" and #proDoc.unverifiedAndUnknownLedger or 0,
+                sample = cap(proDoc.unverifiedAndUnknownLedger or {}, 50),
+                policy = "Moi thong tin chua co bang chung hoac dac ta chinh thuc deu duoc ghi nhan la UNKNOWN/UNVERIFIED, khong duoc dien suy thanh logic chinh thuc.",
+            }
         end
 
         handoff.filePointers = {
@@ -29023,11 +29373,12 @@ do
             totalSystems=12,
             telemetryRecords=s1.recordCount,
             officialRules=s2.officialRulesCount,
-            transitionsTotal=s3.officialCount+s3.clientObservedCount,
-            requirementsTotal=s4.officialCount+s4.sourceAlignedCount,
-            outcomesTotal=s5.officialCount+s5.clientObservedSuccess+s5.clientObservedNonSuccess,
-            itemsTotal=s6.officialCount+s6.clientDiscoveredCount,
-            equipmentTotal=s7.officialCount+s7.clientDiscoveredCount,
+            -- FIX-02: s5 da doi sang clientStateChangedAmbiguous/clientExplicitFailure/clientNoObservableChange (truoc day cong nil gay crash)
+            transitionsTotal=(tonumber(s3.officialCount) or 0)+(tonumber(s3.clientObservedCount) or 0),
+            requirementsTotal=(tonumber(s4.officialCount) or 0)+(tonumber(s4.sourceAlignedCount) or 0),
+            outcomesTotal=(tonumber(s5.officialCount) or 0)+(tonumber(s5.clientStateChangedAmbiguous) or 0)+(tonumber(s5.clientExplicitFailure) or 0)+(tonumber(s5.clientNoObservableChange) or 0),
+            itemsTotal=(tonumber(s6.officialCount) or 0)+(tonumber(s6.clientDiscoveredCount) or 0),
+            equipmentTotal=(tonumber(s7.officialCount) or 0)+(tonumber(s7.clientDiscoveredCount) or 0),
             qaServerTests=s10.officialServerTestsCount,
             file="Official_Deep_Data_V11.json",
         }
@@ -29118,47 +29469,79 @@ do
         end
         table.sort(activeLossCauses, function(a, b) return a.count > b.count end)
         local totalCaptured = #calls + #incoming + totalLost
+        -- CAP-02: Tach bach 3 nhom doc lap (Mat ban ghi that vs Cat noi dung co kiem soat vs Loi ghi/doc file)
+        local trueRecordLoss = (lossByCause.spillQueueDropped or 0) + (lossByCause.spillEncodeFail or 0) + (lossByCause.spillLostAfterDisable or 0) + (lossByCause.captureRecordErrors or 0) + (lossByCause.ramOnlyEvents or 0)
+        local boundedContentTruncation = (lossByCause.csvCellsCut or 0) + (sf25 and ((sf25.plainDepthCut or 0) + (sf25.plainElementsCut or 0)) or 0)
+        local fileWriteReadbackErrors = (lossByCause.storageFailures or 0) + (lossByCause.encodeFailures or 0)
         local f01_dataLossLedger = {
             id = "01_dataLossLedger",
-            status = (totalLost == 0) and "ZERO_LOSS" or "LOSS_ACCOUNTED",
+            status = (trueRecordLoss == 0 and fileWriteReadbackErrors == 0) and ((boundedContentTruncation > 0) and "ZERO_RECORD_LOSS_WITH_BOUNDED_TRUNCATION" or "ZERO_LOSS") or "LOSS_ACCOUNTED",
             totalRecordsLost = totalLost,
+            trueRecordLossCount = trueRecordLoss,
+            boundedContentTruncationCount = boundedContentTruncation,
+            fileWriteReadbackErrorCount = fileWriteReadbackErrors,
             lossRatePct = totalCaptured > 0 and r2((totalLost / totalCaptured) * 100) or 0,
             silentLossPossible = false,
             byCause = lossByCause,
             activeCauses = activeLossCauses,
             storageLedgerEntries = #(stStats.lossLedger or {}),
+            note = "CAP-02: Tach biet mat ban ghi that (trueRecordLossCount), cat noi dung co kiem soat (boundedContentTruncationCount) va loi ghi/doc file (fileWriteReadbackErrorCount).",
         }
 
         -- ---------------------------------------------------------------------
-        -- 02. PAYLOAD INTEGRITY: Phat hien du lieu bi cat hoac hong
+        -- 02. PAYLOAD INTEGRITY (CAP-03): Quet de quy & tach RAM-bounded vs Truncated that vs Corrupt
         -- ---------------------------------------------------------------------
-        local truncPayloads, corruptPayloads, intactPayloads = 0, 0, 0
+        local truncPayloads, corruptPayloads, intactPayloads, ramBoundedDiskFull = 0, 0, 0, 0
         local payloadAnomalies = {}
-        local function checkPayloadSlot(pObj, callIdx, side)
+        local diskFullBySeq = {}
+        for _, dr in ipairs(type(RUM.Intel.diskRecs) == "table" and RUM.Intel.diskRecs or {}) do
+            if type(dr) == "table" and dr.k == "out" and dr.i ~= nil and type(dr.xf) == "table" and dr.xf.truncated == nil then
+                diskFullBySeq[dr.i] = true
+            end
+        end
+        local function scanCorruptRec(v, depth)
+            if depth > 6 then return nil end
+            if isNaN(v) or isInf(v) then return "NAN_OR_INF" end
+            if type(v) == "table" then
+                if v._t == "encode_error" then return "ENCODE_ERROR" end
+                if v._t == "cut" then return "NODE_CUT" end
+                local n = 0
+                for _, sub in pairs(v) do
+                    n = n + 1; if n > 40 then break end
+                    local r = scanCorruptRec(sub, depth + 1)
+                    if r == "NAN_OR_INF" or r == "ENCODE_ERROR" then return r end
+                end
+            end
+            return nil
+        end
+        local function checkPayloadSlot(pObj, callIdx, side, remoteName, seqNo)
             if type(pObj) ~= "table" then return end
-            local isTrunc = (pObj.truncated ~= nil and pObj.truncated ~= false) or (pObj.lossy == true)
-            local isCorrupt = false
+            local isBounded = (pObj.truncated ~= nil and pObj.truncated ~= false) or (pObj.lossy == true)
+            local corruptReason = nil
             local vals = type(pObj.values) == "table" and pObj.values or nil
             if vals then
                 for k, v in pairs(vals) do
-                    if isNaN(v) or isInf(v) then isCorrupt = true end
-                    if type(v) == "table" and v._t == "encode_error" then isCorrupt = true end
+                    local r = scanCorruptRec(v, 1)
+                    if r == "NAN_OR_INF" or r == "ENCODE_ERROR" then corruptReason = r .. "@slot_" .. tostring(k); break end
                 end
             end
-            if isCorrupt then
+            if corruptReason then
                 corruptPayloads = corruptPayloads + 1
-                if #payloadAnomalies < 25 then payloadAnomalies[#payloadAnomalies + 1] = { callIndex = callIdx, side = side, kind = "CORRUPT_OR_NAN" } end
-            elseif isTrunc then
+                if #payloadAnomalies < 40 then payloadAnomalies[#payloadAnomalies + 1] = { callIndex = callIdx, seq = seqNo, remote = remoteName, side = side, kind = "CORRUPT_OR_NAN", reason = corruptReason } end
+            elseif isBounded and seqNo ~= nil and diskFullBySeq[seqNo] then
+                ramBoundedDiskFull = ramBoundedDiskFull + 1
+                intactPayloads = intactPayloads + 1
+            elseif isBounded then
                 truncPayloads = truncPayloads + 1
-                if #payloadAnomalies < 25 then payloadAnomalies[#payloadAnomalies + 1] = { callIndex = callIdx, side = side, kind = "TRUNCATED_LOSSY" } end
+                if #payloadAnomalies < 40 then payloadAnomalies[#payloadAnomalies + 1] = { callIndex = callIdx, seq = seqNo, remote = remoteName, side = side, kind = "TRUNCATED_LOSSY", reason = "ram_preview_bounded_no_full_disk_copy" } end
             else
                 intactPayloads = intactPayloads + 1
             end
         end
         for idx, c in ipairs(calls) do
             if type(c) == "table" then
-                checkPayloadSlot(c.args, c.callIndex or idx, "args")
-                if c.ret then checkPayloadSlot(c.ret, c.callIndex or idx, "ret") end
+                checkPayloadSlot(c.args, c.callIndex or idx, "args", c.remote, c.seq)
+                if c.ret then checkPayloadSlot(c.ret, c.callIndex or idx, "ret", c.remote, c.seq) end
             end
         end
         local totalPayloads = intactPayloads + truncPayloads + corruptPayloads
@@ -29167,10 +29550,12 @@ do
             status = (corruptPayloads > 0) and "CORRUPT_DETECTED" or (truncPayloads > 0 and "PARTIAL_TRUNCATED" or "INTACT"),
             totalPayloads = totalPayloads,
             intactPayloads = intactPayloads,
+            ramBoundedDiskFullPayloads = ramBoundedDiskFull,
             truncatedPayloads = truncPayloads,
             corruptPayloads = corruptPayloads,
             integrityRatePct = totalPayloads > 0 and r2((intactPayloads / totalPayloads) * 100) or 100,
             anomalies = payloadAnomalies,
+            note = "CAP-03: Quet de quy NaN/Inf/encode_error; ban xem truoc RAM bi gioi han nhung da luu day du tren dia (xf) duoc tinh la ramBoundedDiskFullPayloads (khong bao loi gia).",
         }
 
         -- ---------------------------------------------------------------------
@@ -29313,15 +29698,41 @@ do
             hasPreviousBaseline = (prevBase ~= nil),
             currentMetrics = curMetrics,
         }
-        if prevBase then
+        -- CAP-05: Chong dem trung cung phien + doi chieu tap Remote giua cac phien
+        local curRemoteSet = {}
+        for _, rm in ipairs(commRemotes) do if type(rm) == "table" and rm.path then curRemoteSet[rm.path] = true end end
+        if prevBase and tostring(prevBase.session or "") == sid then
+            sessionCmp.previousSession = prevBase.session
+            sessionCmp.sameSessionReexport = true
+            sessionCmp.status = "SAME_SESSION_REEXPORT_NO_DOUBLE_COUNT"
+            sessionCmp.deltas = { callsDelta = 0, mechanicsDelta = 0, fuzzRunsDelta = 0 }
+        elseif prevBase then
             local prevCalls = tonumber(prevBase.callsTotal) or 0
             local prevMech = tonumber(prevBase.mechanicsCount) or 0
+            local addedRem, missingRem, sharedRem = {}, {}, 0
+            local prevRemSet = type(prevBase.remoteSet) == "table" and prevBase.remoteSet or nil
+            if not prevRemSet and type(prevBase.calledRemotes) == "table" then
+                prevRemSet = {}
+                for _, rmPath in ipairs(prevBase.calledRemotes) do
+                    if type(rmPath) == "string" then prevRemSet[rmPath] = true end
+                end
+            end
+            if prevRemSet then
+                for p in pairs(curRemoteSet) do
+                    if prevRemSet[p] then sharedRem = sharedRem + 1 else addedRem[#addedRem + 1] = p end
+                end
+                for p in pairs(prevRemSet) do
+                    if not curRemoteSet[p] then missingRem[#missingRem + 1] = p end
+                end
+                table.sort(addedRem); table.sort(missingRem)
+            end
             sessionCmp.previousSession = prevBase.session or "PREVIOUS"
             sessionCmp.deltas = {
                 callsDelta = curMetrics.callsTotal - prevCalls,
                 mechanicsDelta = curMetrics.mechanicsCount - prevMech,
                 fuzzRunsDelta = curMetrics.fuzzRunsCount - (tonumber(prevBase.fuzzRunsCount) or 0),
             }
+            sessionCmp.remoteSetDiff = prevRemSet and { shared = sharedRem, added = cap(addedRem, 30), missing = cap(missingRem, 30) } or "NO_PREV_REMOTE_SET"
             sessionCmp.status = (curMetrics.callsTotal >= prevCalls and curMetrics.mechanicsCount >= prevMech) and "EXPANDED_OR_STABLE" or "REDUCED_COVERAGE"
         else
             sessionCmp.status = "FIRST_SESSION_BASELINE"
@@ -29361,18 +29772,24 @@ do
         }
 
         -- ---------------------------------------------------------------------
-        -- 08. RAW DATA RECONCILIATION: Doi chieu du lieu goc voi bao cao
+        -- 08. RAW DATA RECONCILIATION (CAP-01): Doi chieu 3 chieu RAM <-> Disk JSONL <-> Exported Raw (tinh ca coalescedOut)
         -- ---------------------------------------------------------------------
         local recMismatches = {}
         local capRecorded = tonumber(capSt.recorded) or #calls
         local capSeq = tonumber(capSt.seq) or #calls
         local diskOut = (type(ver.found) == "table" and tonumber(ver.found.out)) or nil
         local rawDropped = tonumber(commSt.rawDropped) or 0
-        if (#calls + rawDropped) ~= capRecorded and capRecorded > 0 and #calls > 0 then
-            recMismatches[#recMismatches + 1] = ("ramCalls(%d)+rawDropped(%d) ~= capture.recorded(%d)"):format(#calls, rawDropped, capRecorded)
+        local coalescedOut = tonumber(inp.coalescedOut) or (V7 and V7.comm and tonumber(V7.comm.coalescedOut)) or 0
+        local exportedRawEvents = tonumber(inp.exportedRawEvents)
+        local ramAccounted = #calls + rawDropped + coalescedOut
+        if ramAccounted ~= capRecorded and capRecorded > 0 and #calls > 0 and math.abs(ramAccounted - capRecorded) > 0 then
+            recMismatches[#recMismatches + 1] = ("ramCalls(%d)+rawDropped(%d)+coalescedOut(%d)=%d ~= capture.recorded(%d)"):format(#calls, rawDropped, coalescedOut, ramAccounted, capRecorded)
         end
         if diskOut ~= nil and diskOut ~= capSeq then
             recMismatches[#recMismatches + 1] = ("diskOut(%d) ~= capture.seq(%d)"):format(diskOut, capSeq)
+        end
+        if exportedRawEvents ~= nil and diskOut ~= nil and exportedRawEvents < diskOut then
+            recMismatches[#recMismatches + 1] = ("exportedRawEvents(%d) < diskOut(%d)"):format(exportedRawEvents, diskOut)
         end
         local f08_rawDataReconciliation = {
             id = "08_rawDataReconciliation",
@@ -29380,9 +29797,12 @@ do
             reconciled = (#recMismatches == 0),
             ramCallsCount = #calls,
             rawDroppedCount = rawDropped,
+            coalescedOutCount = coalescedOut,
+            ramAccountedTotal = ramAccounted,
             captureRecordedCount = capRecorded,
             captureSeqCount = capSeq,
             diskVerifiedOutCount = diskOut,
+            exportedRawEventsCount = exportedRawEvents,
             mismatches = recMismatches,
         }
 
@@ -29446,20 +29866,50 @@ do
         }
 
         -- ---------------------------------------------------------------------
-        -- 11. TIMELINE INTEGRITY: Kiem tra tinh nhat quan cua dong thoi gian
+        -- 11. TIMELINE INTEGRITY (CAP-04): Truc chinh la clock+seq; tach cross-scan t reset & async InvokeServer khoi vi pham that
         -- ---------------------------------------------------------------------
-        local tlViolations = {}
-        local prevT, prevSeq = -math.huge, -math.huge
+        local tlViolations, crossScanResets, asyncInvokeReorders = {}, 0, 0
+        local prevClock, prevSeq = -math.huge, -math.huge
+        local prevTByScan = {}
         for idx, c in ipairs(calls) do
             if type(c) == "table" then
+                local clkVal = tonumber(c.clock)
                 local tVal = tonumber(c.t)
                 local sVal = tonumber(c.seq)
-                if tVal and tVal < prevT - 0.001 then
-                    tlViolations[#tlViolations + 1] = { index = idx, kind = "TIMESTAMP_REVERSAL", t = tVal, prevT = prevT }
+                local scId = tostring(c.scanId or "default")
+                if clkVal then
+                    if clkVal < prevClock - 0.005 then
+                        if c.method == "InvokeServer" then
+                            asyncInvokeReorders = asyncInvokeReorders + 1
+                        else
+                            tlViolations[#tlViolations + 1] = { index = idx, kind = "CLOCK_REVERSAL", clock = clkVal, prevClock = prevClock, remote = c.remote }
+                        end
+                    end
+                    prevClock = math.max(prevClock, clkVal)
+                elseif tVal then
+                    local pt = prevTByScan[scId]
+                    if pt and tVal < pt - 0.005 then
+                        if c.method == "InvokeServer" then
+                            asyncInvokeReorders = asyncInvokeReorders + 1
+                        else
+                            tlViolations[#tlViolations + 1] = { index = idx, kind = "TIMESTAMP_REVERSAL_WITHIN_SCAN", scanId = scId, t = tVal, prevT = pt, remote = c.remote }
+                        end
+                    elseif not pt and idx > 1 then
+                        crossScanResets = crossScanResets + 1
+                    end
+                    prevTByScan[scId] = math.max(pt or -math.huge, tVal)
                 end
-                if tVal then prevT = math.max(prevT, tVal) end
+                if tVal and clkVal then
+                    local pt = prevTByScan[scId]
+                    if not pt and idx > 1 then crossScanResets = crossScanResets + 1 end
+                    prevTByScan[scId] = math.max(pt or -math.huge, tVal)
+                end
                 if sVal and sVal < prevSeq then
-                    tlViolations[#tlViolations + 1] = { index = idx, kind = "SEQ_REVERSAL", seq = sVal, prevSeq = prevSeq }
+                    if c.method == "InvokeServer" then
+                        asyncInvokeReorders = asyncInvokeReorders + 1
+                    else
+                        tlViolations[#tlViolations + 1] = { index = idx, kind = "SEQ_REVERSAL", seq = sVal, prevSeq = prevSeq, remote = c.remote }
+                    end
                 end
                 if sVal then prevSeq = math.max(prevSeq, sVal) end
             end
@@ -29469,7 +29919,10 @@ do
             status = (#tlViolations == 0) and "MONOTONIC_OK" or "TIMELINE_ANOMALY",
             eventsChecked = #calls,
             violationsCount = #tlViolations,
+            crossScanRelativeClockResets = crossScanResets,
+            asyncInvokeCompletionReorders = asyncInvokeReorders,
             violations = cap(tlViolations, 25),
+            note = "CAP-04: Kiem tra don dieu tren truc tuyet doi (clock/seq) va trong cung scanId; tach biet reset dong ho tuong doi khi quet nhieu lan va InvokeServer hoan thanh bat dong bo khoi vi pham that.",
         }
 
         -- ---------------------------------------------------------------------
@@ -38381,6 +38834,11 @@ do
         local isMock = (opts.mockMode == true) or (type(opts.mockServer) == "function")
         local auth, envKind = FuzzSafety.checkStrictAuth()
         local al = V.fuzzAllow or V.loadFuzzAllow()
+        -- QA-08: Khi bat che do xac thuc quyen chat (strictAuthRequired), chi cho phep live-fuzz trong Studio hoac game co attribute RUM_QA_Enabled=true
+        local requireStrict = (opts.strictAuthRequired == true) or (al and al.strictAuthRequired == true)
+        if not isMock and requireStrict and envKind ~= "studio" and envKind ~= "developer_opt_in" then
+            return false, "unauthorized_live_environment_strict_auth_required", nil
+        end
         if not isMock and al and al.allowAll == false and not (al.remotes and al.remotes[path]) then
             return false, "remote_not_in_allowlist", nil
         end
@@ -38842,7 +39300,14 @@ do
             weakEvidenceFail = true
             reasons[#reasons + 1] = "NOTE (non-blocking): FAIL based on heuristic expectation only, no official contract to confirm it"
         end
-        return { verdict = verdict, failureCategory = failureCategory, falsePositiveFlag = falsePositiveFlag, falseNegativePrevented = falseNegativeFlag, logicalReject = logicalReject, rejectReason = respInfo.rejectReason, reasons = reasons, executionSucceeded = executionSucceeded, businessResultCorrect = businessResultCorrect, unexpectedStateKeys = unexpectedStateKeys, stateConsistentWithContract = stateConsistentWithContract, weakEvidencePass = weakEvidencePass, weakEvidenceFail = weakEvidenceFail }
+        -- QA-02 & QA-03: Loai bo False PASS (vacuous) va False FAIL (chi dua tren heuristic khong co contract chinh thuc)
+        local strictVerdict = verdict
+        if verdict == "FAIL" and weakEvidenceFail then
+            strictVerdict = "INCONCLUSIVE_UNCONTRACTED"
+        elseif verdict == "PASS" and weakEvidencePass then
+            strictVerdict = "INCONCLUSIVE_WEAK_EVIDENCE"
+        end
+        return { verdict = verdict, strictVerdict = strictVerdict, failureCategory = failureCategory, falsePositiveFlag = falsePositiveFlag, falseNegativePrevented = falseNegativeFlag, logicalReject = logicalReject, rejectReason = respInfo.rejectReason, reasons = reasons, executionSucceeded = executionSucceeded, businessResultCorrect = businessResultCorrect, unexpectedStateKeys = unexpectedStateKeys, stateConsistentWithContract = stateConsistentWithContract, weakEvidencePass = weakEvidencePass, weakEvidenceFail = weakEvidenceFail }
     end
 
     -- (#03) VERDICT CONSISTENCY: ngan mau thuan giua results, qualityGate, regression, recovery
@@ -38895,13 +39360,29 @@ do
         if recovery and not recovery.clientClean and (recovery.postResetResidualCount or 0) > 0 then
             blockers[#blockers + 1] = "unrecovered_residual_state"
         end
+        -- QA-03: Khong bao gio cap PASS cho Quality Gate khi co case PASS rong (weakEvidencePass > 0); dong thoi tach rieng strictStatus (ha cap cac FAIL chi dua tren heuristic)
         local status = "PASS"
         if #blockers > 0 then
             status = "FAIL"
-        elseif counts.inconclusive > 0 or stopped ~= nil or (recovery and not recovery.verified) or (completeness and not completeness.complete) then
+        elseif counts.inconclusive > 0 or (counts.weakEvidencePass or 0) > 0 or stopped ~= nil or (recovery and not recovery.verified) or (completeness and not completeness.complete) then
             status = "INCONCLUSIVE_NEEDS_REVIEW"
         end
-        return { status = status, passed = (status == "PASS"), blockers = blockers, verdictBreakdown = counts }
+        local sc = type(counts.strictCounts) == "table" and counts.strictCounts or counts
+        local strictStatus = status
+        if status == "FAIL" and (sc.fail or 0) == 0 and (sc.err or 0) == 0 and (sc.flaky or 0) == 0 and (counts.weakEvidenceFail or 0) > 0 then
+            -- Tat ca case FAIL chi la heuristic khong co contract chinh thuc -> strictStatus ha ve INCONCLUSIVE_NEEDS_CONTRACT
+            strictStatus = "INCONCLUSIVE_NEEDS_CONTRACT"
+        end
+        return {
+            status = status,
+            strictStatus = strictStatus,
+            passed = (status == "PASS"),
+            blockers = blockers,
+            verdictBreakdown = counts,
+            strictVerdictBreakdown = sc,
+            weakEvidencePassCount = counts.weakEvidencePass or 0,
+            heuristicOnlyFailuresDowngraded = counts.weakEvidenceFail or 0,
+        }
     end
 
     -- CORE 02: FUZZ EXECUTION (Dataset Manager, Duplicate Detector, Checkpoint Readback #06)
@@ -39058,7 +39539,13 @@ do
     end
 
     function FuzzEvidence.buildReport(results, dsMeta, isMock, contractSrc, contractMeta, recovery, envCheck, opts)
-        local counts = { processed = #results, executed = 0, skippedInRun = 0, pass = 0, fail = 0, inconclusive = 0, flaky = 0, err = 0, skipped = 0, falsePositivesCaught = 0, falseNegativesPrevented = 0 }
+        local counts = {
+            processed = #results, executed = 0, skippedInRun = 0,
+            pass = 0, fail = 0, inconclusive = 0, flaky = 0, err = 0, skipped = 0,
+            falsePositivesCaught = 0, falseNegativesPrevented = 0,
+            weakEvidencePass = 0, weakEvidenceFail = 0,
+            strictCounts = { pass = 0, fail = 0, inconclusive = 0, flaky = 0, err = 0 },
+        }
         local failBreakdown, corruptCount, traceability, conflicts = {}, 0, {}, {}
 
         for _, rr in ipairs(results) do
@@ -39078,6 +39565,14 @@ do
                 elseif rr.verdict == "FLAKY" then counts.flaky = counts.flaky + 1
                 elseif rr.verdict == "ERROR" then counts.err = counts.err + 1 end
 
+                if rr.weakEvidencePass then counts.weakEvidencePass = counts.weakEvidencePass + 1 end
+                if rr.weakEvidenceFail then counts.weakEvidenceFail = counts.weakEvidenceFail + 1 end
+                local sv = rr.strictVerdict or rr.verdict
+                if sv == "PASS" then counts.strictCounts.pass = counts.strictCounts.pass + 1
+                elseif sv == "FAIL" then counts.strictCounts.fail = counts.strictCounts.fail + 1
+                elseif sv == "FLAKY" then counts.strictCounts.flaky = counts.strictCounts.flaky + 1
+                elseif sv == "ERROR" then counts.strictCounts.err = counts.strictCounts.err + 1
+                else counts.strictCounts.inconclusive = counts.strictCounts.inconclusive + 1 end
                 if rr.falsePositiveFlag then counts.falsePositivesCaught = counts.falsePositivesCaught + 1 end
                 if rr.falseNegativePrevented then counts.falseNegativesPrevented = counts.falseNegativesPrevented + 1 end
                 if rr.failureCategory then failBreakdown[rr.failureCategory] = (failBreakdown[rr.failureCategory] or 0) + 1 end
@@ -39620,6 +40115,7 @@ do
                     caseMissingEvidence = caseMissingEvidence, caseEvidenceComplete = (#caseMissingEvidence == 0),
                     responseClassification = lastObs.responseAnalysis and lastObs.responseAnalysis.responseClassification or nil,
                     unexpectedStateKeys = lastEval.unexpectedStateKeys, stateConsistentWithContract = lastEval.stateConsistentWithContract,
+                    strictVerdict = isFlaky and "FLAKY" or (lastEval.strictVerdict or finalVerdict),
                     weakEvidencePass = lastEval.weakEvidencePass,
                     weakEvidenceFail = lastEval.weakEvidenceFail,
                 }
@@ -39705,6 +40201,13 @@ do
             coreVersion = FuzzPro.VERSION,
             provenance = evidenceReport.evidenceTier,
             evidenceTier = evidenceReport.evidenceTier,
+            evidenceOrigin = isMock and "SIMULATED_MOCK" or "AUTHORIZED_LIVE_QA",
+            environmentIsolation = {
+                isMock = isMock,
+                isolatedFromNaturalPlaytest = true,
+                envKind = RUM.V11.activeEnvKind or "default_enabled",
+                allowStatus = RUM.V11.fuzzAllowStatus or "auto_enabled_all_remotes",
+            },
             isolation = envReport,
             environmentConsistency = envConsistency,
             longSessionStability = longSession,
@@ -40203,8 +40706,24 @@ do
             seconds = r2(os.clock() - t0),
             outcomes = outcomes,
         }
+        burstRep.evidenceOrigin = isMock and "SIMULATED_MOCK" or "AUTHORIZED_LIVE_QA"
+        burstRep.environmentIsolation = {
+            isMock = isMock,
+            isolatedFromNaturalPlaytest = true,
+            envKind = RUM.V11.activeEnvKind or "default_enabled",
+        }
         FuzzPro.burstHistory[#FuzzPro.burstHistory + 1] = burstRep
         while #FuzzPro.burstHistory > 30 do table.remove(FuzzPro.burstHistory, 1) end
+        -- QA-07: Dong bo ket qua Burst vao Master DB (tach biet mock vs live)
+        if type(masterDb) == "table" then
+            if isMock then
+                masterDb.fuzzBurstMock = masterDb.fuzzBurstMock or {}
+                masterDb.fuzzBurstMock[targetPath] = burstRep
+            else
+                masterDb.fuzzBurstLive = masterDb.fuzzBurstLive or {}
+                masterDb.fuzzBurstLive[targetPath] = burstRep
+            end
+        end
         return true, ("Burst %s (%dx): accepted=%d rej=%d · %s"):format(targetPath, burstCount, okCalls, logicalRejects, burstRep.verdict), burstRep
     end
 
@@ -40507,7 +41026,120 @@ do
             ("pg=%s rb=%s gate=%s reg=%s"):format(tostring(okPg), tostring(ok19), tostring(ok24), tostring(ok25))
     end)
 
-        RUM.Tests.add("v4.11 passive[1/2]: Multi-Header Buffer Decoder, SubCommand & Structural Fingerprint", function()
+        RUM.Tests.add("v4.48 closure[1/4]: QA-03 strictCounts/qualityGate (downgrades vacuous PASS & heuristic-only FAIL)", function()
+        local fakeResFail = { { caseId = "C1", verdict = "FAIL", strictVerdict = "INCONCLUSIVE_UNCONTRACTED", weakEvidenceFail = true, sent = true } }
+        local cntF, _ = FuzzEvidence.buildReport(fakeResFail, { rawPlanned = 1, uniqueQueued = 1, duplicatesRemoved = 0, skippedByCap = 0 }, true, "NONE", nil, { verified = true, clientClean = true }, { consistent = true }, {})
+        local gF = FuzzVerify.qualityGate(cntF, { verified = true, clientClean = true }, { corruptFree = true, cancellationClean = true, envConsistent = true }, nil, { complete = true }, { reconciled = true })
+        local fakeResPass = { { caseId = "C2", verdict = "PASS", strictVerdict = "INCONCLUSIVE_WEAK_EVIDENCE", weakEvidencePass = true, sent = true } }
+        local cntP, _ = FuzzEvidence.buildReport(fakeResPass, { rawPlanned = 1, uniqueQueued = 1, duplicatesRemoved = 0, skippedByCap = 0 }, true, "OFFICIAL", nil, { verified = true, clientClean = true }, { consistent = true }, {})
+        local gP = FuzzVerify.qualityGate(cntP, { verified = true, clientClean = true }, { corruptFree = true, cancellationClean = true, envConsistent = true }, nil, { complete = true }, { reconciled = true })
+        local okF = (gF.strictStatus == "INCONCLUSIVE_NEEDS_CONTRACT" and gF.heuristicOnlyFailuresDowngraded == 1)
+        local okP = (gP.status == "INCONCLUSIVE_NEEDS_REVIEW" and gP.weakEvidencePassCount == 1)
+        return (okF and okP), ("okF=%s okP=%s"):format(tostring(okF), tostring(okP))
+    end)
+
+    RUM.Tests.add("v4.48 closure[2/4]: CAP-05/06 sessionRegressionDiff saves remoteSet/exportMs + remoteSetDiff fallback", function()
+        local diff, snapDoc = IN.sessionRegressionDiff({ session = "S_V448_T", calledRemotes = { "RS.Buy", "RS.Mine" }, callsTotal = 10, mechanicsCount = 2, fuzzRunsCount = 1, exportMs = 250 })
+        local okSnap = (type(snapDoc) == "table" and type(snapDoc.remoteSet) == "table" and snapDoc.remoteSet["RS.Buy"] == true and snapDoc.exportMs == 250 and snapDoc.mechanicsCount == 2)
+        local r25 = IN.runIntegritySuite25({
+            session = "S_V448_NEW", calls = {}, incoming = {}, files = {},
+            unifiedCorePro = {}, captureReport = { capture = {}, comm = {}, spill = {} },
+            prevBaseline = { session = "S_V448_OLD", calledRemotes = { "RS.LegacyOnly" }, callsTotal = 5, mechanicsCount = 1 },
+        })
+        local sc = r25.functions["06_sessionComparison"]
+        local okCmp = (type(sc.remoteSetDiff) == "table" and #(sc.remoteSetDiff.missing or {}) == 1)
+        return (okSnap and okCmp), ("snap=%s cmp=%s"):format(tostring(okSnap), tostring(okCmp))
+    end)
+
+    RUM.Tests.add("v4.48 closure[3/4]: GP-05 4-axis economy (currency/item/xp/resource) + ZIP-03 5-report crossFileConsistency", function()
+        local pro = IN.buildUnifiedCorePro({
+            session = "S_448_ECO", files = {}, callsTotal = 2, calls = { { remote = "RS.Chop", observed = true, outcome = "state_changed" }, { remote = "RS.Chop", observed = true, outcome = "state_changed" } },
+            dossier = { cards = { { remote = "RS.Chop", remoteId = "R1", calls = 2, measured = 2, successRate = 1, stateKeysChanged = { { name = "leaderstats.Wood", count = 2 }, { name = "leaderstats.Coins", count = 2 } } } } },
+            semantic = { remotes = {} },
+        })
+        local eco = pro.gameplaySpecification and pro.gameplaySpecification.economyCategorySignals or {}
+        local okEco = ((eco.resource or 0) >= 1 and (eco.currency or 0) >= 1)
+        local ho = IN.enrichAiHandoff({ schema = "RUM_V11_AI_HANDOFF_V10", session = "S_448_ECO" }, {
+            session = "S_448_ECO", callsTotal = 2, unifiedPro = pro,
+            dataIntegrity = { totalLost = 0 },
+            integritySuite25 = { functions = { ["01_dataLossLedger"] = { totalRecordsLost = 0 }, ["08_rawDataReconciliation"] = { ramCallsCount = 2 } } },
+            qualityGate = { gate = pro.qualityGate and pro.qualityGate.gate or nil },
+            fullReportCounts = { callsTotal = 2 },
+        })
+        local okZip = (ho.crossFileConsistency and ho.crossFileConsistency.consistent == true and (ho.crossFileConsistency.reportsCheckedCount or 0) >= 5)
+        return (okEco and okZip), ("eco=%s(res=%d) zip=%s(n=%d)"):format(tostring(okEco), eco.resource or 0, tostring(okZip), ho.crossFileConsistency and ho.crossFileConsistency.reportsCheckedCount or 0)
+    end)
+
+    RUM.Tests.add("v4.48 closure[4/4]: QA-08 strictAuthRequired flag & mock isolation allowed", function()
+        local okMock = FuzzSafety.validateEnvironment("RS.Test", { mockMode = true, strictAuthRequired = true })
+        local _, envKind = FuzzSafety.checkStrictAuth()
+        local okLive, errLive = FuzzSafety.validateEnvironment("RS.Test", { mockMode = false, strictAuthRequired = true })
+        local expectedLive = (envKind == "studio" or envKind == "developer_opt_in")
+        local okAuth = (okMock == true) and ((okLive == true) == expectedLive) and (expectedLive or errLive == "unauthorized_live_environment_strict_auth_required")
+        return okAuth, ("mock=%s live=%s env=%s"):format(tostring(okMock), tostring(okLive), tostring(envKind))
+    end)
+
+    RUM.Tests.add("v4.47 fix[1/4]: FIX-01..04 (deepSuiteV7 uncalled, officialDeepDataV11 math, table.concat table-safe, FKM12)", function()
+        local okV7, d7, _, ho7 = pcall(IN.deepSuiteV7, { session = "S447", snap = {}, calls = {}, incoming = {}, dossier = { cards = {} }, uncalled = { "RS.TestUncalled" } })
+        local ok1 = (okV7 and type(d7) == "table" and type(ho7) == "table" and ho7.status ~= "PARTIAL_FALLBACK")
+        local ok11, d11, s11 = pcall(IN.officialDeepDataV11, { session = "S447", snap = {}, calls = { { remote = "RS.Buy", observed = true, outcome = "state_changed" } }, v9Doc = {}, v10Doc = {} })
+        local ok2 = (ok11 and type(s11) == "table" and s11.outcomesTotal == 1)
+        local okPro, pro = pcall(IN.buildUnifiedCorePro, {
+            session = "S447", files = {}, callsTotal = 1, calls = { { remote = "RS.Buy", observed = true, outcome = "state_changed" } },
+            dossier = { cards = { { remote = "RS.Buy", remoteId = "R1", calls = 3, measured = 3, successRate = 1, stateKeysChanged = { { name = "leaderstats.Coins", count = 3 } } } } },
+            semantic = { remotes = {} },
+        })
+        local ok3 = (okPro and type(pro) == "table" and pro.status ~= "ERROR" and type(pro.unifiedFunctionKnowledgeCatalog) == "table" and #pro.unifiedFunctionKnowledgeCatalog == 1)
+        local km = ok3 and pro.unifiedFunctionKnowledgeCatalog[1].knowledgeModel or nil
+        local ok4 = (type(km) == "table" and km.functionIdentity ~= nil and km.functionHierarchy ~= nil and km.preconditions ~= nil and km.stateModel ~= nil and km.lifecycle ~= nil and km.businessRules ~= nil and km.dependencies ~= nil and km.resultEvidence ~= nil and km.errorHandling ~= nil and km.completionCriteria ~= nil and km.missingKnowledge ~= nil and km.verificationStatus ~= nil and km.businessRules.verifiedRules == "UNKNOWN")
+        return (ok1 and ok2 and ok3 and ok4), ("f1=%s f2=%s f3=%s fkm=%s"):format(tostring(ok1), tostring(ok2), tostring(ok3), tostring(ok4))
+    end)
+
+    RUM.Tests.add("v4.47 cap[2/4]: CAP-01..05 (3-way reconciliation w/ coalesced, 3-bucket loss, timeline cross-scan, session dedupe)", function()
+        local callsT = {
+            { callIndex = 1, seq = 1, scanId = "S1", t = 1.0, clock = 100.0, remote = "RS.A", method = "FireServer", args = { argc = 1, values = { ["1"] = 10 } } },
+            { callIndex = 2, seq = 2, scanId = "S2", t = 0.2, clock = 105.0, remote = "RS.B", method = "InvokeServer", args = { argc = 1, values = { ["1"] = "ok" } } },
+        }
+        local res = IN.runIntegritySuite25({
+            session = "S_CAP447", calls = callsT, incoming = {}, files = {},
+            captureReport = { capture = { recorded = 5, seq = 2 }, comm = { rawDropped = 0 }, spill = {} },
+            verify = { found = { out = 2 } }, coalescedOut = 3, exportedRawEvents = 2,
+            prevBaseline = { session = "S_CAP447", callsTotal = 2, mechanicsCount = 0 },
+        })
+        local f = res.functions
+        local ok01 = (f["08_rawDataReconciliation"].reconciled == true and f["08_rawDataReconciliation"].coalescedOutCount == 3)
+        local ok02 = (f["01_dataLossLedger"].trueRecordLossCount == 0 and f["01_dataLossLedger"].fileWriteReadbackErrorCount == 0)
+        local ok04 = (f["11_timelineIntegrity"].status == "MONOTONIC_OK" and f["11_timelineIntegrity"].crossScanRelativeClockResets >= 1)
+        local ok05 = (f["06_sessionComparison"].status == "SAME_SESSION_REEXPORT_NO_DOUBLE_COUNT")
+        return (ok01 and ok02 and ok04 and ok05), ("r=%s l=%s tl=%s s=%s"):format(tostring(ok01), tostring(ok02), tostring(ok04), tostring(ok05))
+    end)
+
+    RUM.Tests.add("v4.47 qa[3/4]: QA-01..08 (Mock vs Live MDB isolation, strictVerdict no False FAIL/PASS without contract)", function()
+        local evFail = FuzzVerify.evaluateCase({ ok = true, timedOut = false, stateKeysChanged = {}, invokeReturn = { success = false } }, { hasContract = false, expectReject = false }, 8)
+        local evPass = FuzzVerify.evaluateCase({ ok = true, timedOut = false, stateKeysChanged = {} }, { hasContract = true, expectedKeys = {} }, 8)
+        local fakeDb = {}
+        MDB.mergeFuzzResult(fakeDb, { remote = "RS.MockOnly", mode = "MOCK_SIMULATED", evidenceOrigin = "SIMULATED_MOCK", executed = 2, okCount = 2, results = {} })
+        local okIso = (fakeDb.fuzzObservations == nil and type(fakeDb.fuzzMockObservations) == "table" and fakeDb.fuzzMockObservations["RS.MockOnly"] ~= nil)
+        local okStrict = (evFail.strictVerdict == "INCONCLUSIVE_UNCONTRACTED" and evPass.strictVerdict == "INCONCLUSIVE_WEAK_EVIDENCE")
+        return (okIso and okStrict), ("iso=%s strict=%s"):format(tostring(okIso), tostring(okStrict))
+    end)
+
+    RUM.Tests.add("v4.47 zip[4/4]: ZIP-01..06 (Handoff deduped knowledge summary, crossFileConsistency, zipSelfSufficiencyAudit, unknowns)", function()
+        local pro = IN.buildUnifiedCorePro({
+            session = "S_ZIP447", files = {}, callsTotal = 2, calls = { { remote = "RS.Shop", observed = true, outcome = "state_changed" }, { remote = "RS.Shop", observed = true, outcome = "state_changed" } },
+            dossier = { cards = { { remote = "RS.Shop", remoteId = "R1", calls = 2, measured = 2, successRate = 1, stateKeysChanged = { { name = "leaderstats.Coins", count = 2 } } } } },
+            semantic = { remotes = {} },
+        })
+        local ho = IN.enrichAiHandoff({ schema = "RUM_V11_AI_HANDOFF_V10", session = "S_ZIP447" }, { session = "S_ZIP447", callsTotal = 2, unifiedPro = pro })
+        local okZ = (type(ho.unifiedKnowledgeSummary) == "table" and ho.unifiedKnowledgeSummary.totalFunctions == 1
+            and type(ho.crossFileConsistency) == "table" and ho.crossFileConsistency.consistent == true
+            and type(ho.zipSelfSufficiencyAudit) == "table" and ho.zipSelfSufficiencyAudit.noInternalFallbackErrors == true
+            and type(ho.unverifiedClaimsAndUnknowns) == "table" and ho.unverifiedClaimsAndUnknowns.totalUnknownEntries >= 1
+            and type(ho.fifteenSystemsUpgradedIndex) == "table" and ho.fifteenSystemsUpgradedIndex["15_gameplaySpecificationExport"] ~= nil)
+        return okZ, ("zipOk=%s"):format(tostring(okZ))
+    end)
+
+    RUM.Tests.add("v4.11 passive[1/2]: Multi-Header Buffer Decoder, SubCommand & Structural Fingerprint", function()
         local hasBuf = (type(buffer) == "table" and type(buffer.create) == "function")
         local okBuf = true
         if hasBuf then
@@ -40601,7 +41233,23 @@ do
         IN.plainReset()
         local c,err=profStage("gather_core",function() return gather(yield) end)
         if not c then return false,err end
-        local it,calls,sid,cr,dl,ver=c.it,c.calls,c.sid,c.cr,c.dl,c.ver
+        local it,callsRaw,sid,cr,dl,ver=c.it,c.calls,c.sid,c.cr,c.dl,c.ver
+        local exportStartClock=os.clock()
+        -- CAP-04: Sap xep on dinh ban sao nong cua `calls` theo truc (clock -> seq -> index goc) truoc khi xuat Remote_Raw/CSV & chay Suite25 de dam bao dong thoi gian don dieu
+        local calls={}
+        local callOrderIdx={}
+        for idxC,itemC in ipairs(callsRaw or {}) do
+            calls[idxC]=itemC
+            callOrderIdx[itemC]=idxC
+        end
+        table.sort(calls,function(a,b)
+            local ca,cb=tonumber(a.clock),tonumber(b.clock)
+            if ca and cb and ca~=cb then return ca<cb end
+            local sa,sb=tonumber(a.seq),tonumber(b.seq)
+            if sa and sb and sa~=sb then return sa<sb end
+            return (callOrderIdx[a] or 0)<(callOrderIdx[b] or 0)
+        end)
+        c.calls=calls
         local prefix=("RUM_V11_%s_%s_"):format(tostring(game.PlaceId),tostring(sid))
         local lines,rawStats=IN.v11Raw(calls,c.frozenIncoming or V7.comm.rawIncoming,sid,c.sinfo,c.diskRecs)
         local enc,encFail={}, 0
@@ -40957,6 +41605,9 @@ do
         local okRDiff,regDiff,baseDoc,basePath=pcall(IN.sessionRegressionDiff,{
             session=sid,calledRemotes=calledList,subCommands=subList,
             callsTotal=#calls,calledCoveragePct=covVal,
+            mechanicsCount=#(histories[1] and histories[1].mechanics and histories[1].mechanics.mechanics or {}),
+            fuzzRunsCount=#(RUM.V11.fuzzHistory or {}),
+            exportMs=math.floor((os.clock()-exportStartClock)*1000+0.5),
             actionsTotal=c.actionLog and c.actionLog.total,
             lifecyclesTotal=c.lifecycle and c.lifecycle.total,
             secondaryTotal=c.v10Summary and c.v10Summary.secondaryTotal,
@@ -40974,6 +41625,7 @@ do
         if #V7.posSampler.samples>0 then
             put({key="Position_Samples.json",kind="json",data={schema="RUM_WORLD_POSITION_SAMPLES_V1",intervalSeconds=V7.posSampler.interval,startedAtUnix=V7.posSampler.startedAtUnix,count=#V7.posSampler.samples,samples=V7.posSampler.samples}})
         end
+        pcall(collectgarbage,"step",200)
         local okSH,serverHelperSrc=pcall(IN.generateServerHelper,c.dossier,c.stateChanges)
         if okSH and type(serverHelperSrc)=="string" then
             put({key="Server_Verification_Helper.lua",kind="text",text=serverHelperSrc})
@@ -41088,6 +41740,8 @@ do
             rf[#rf+1]="LUU Y QUAN TRONG (tranh AI hieu sai):"
             rf[#rf+1]="- Moi ket luan la QUAN SAT PHIA CLIENT, khong phai chung minh logic server. Xem `confidenceBreakdown` cua tung function (OBSERVED/SUPPORTED/HYPOTHESIS/VERIFIED/UNVERIFIED/UNKNOWN) truoc khi khang dinh."
             rf[#rf+1]="- `dataQualityGate` trong Gameplay_Insights.json phai la PASS truoc khi coi du lieu la du de ket luan chac chan."
+            rf[#rf+1]="- Ho so kien thuc thong nhat 12 thanh phan (Function Knowledge Model) va dac ta gameplay (`gameplaySpecification`) nam trong `Unified_Deep_Core_Pro.json`; tom tat va `zipSelfSufficiencyAudit` / `unverifiedClaimsAndUnknowns` nam trong `AI_Handoff_Brief.json`."
+            rf[#rf+1]="- Moi thong tin chua co bang chung hoac dac ta chinh thuc deu ghi la `UNKNOWN`, khong tu suy luan thanh logic chinh thuc."
             rf[#rf+1]="- File nay chi la huong dan doc, KHONG thay the cho viec doc `provenance`/`confidenceBreakdown` trong tung ket luan cu the."
             local readFirstText=table.concat(rf,"\n")
             put({key="00_READ_FIRST.md",kind="text",text=readFirstText})
@@ -41525,6 +42179,8 @@ do
                     csvCut = csvCut,
                     encodeFailures = encFail,
                     sharedFacts = intFacts,
+                    coalescedOut = V7.comm and V7.comm.coalescedOut or 0,
+                    exportedRawEvents = rawStats and rawStats.events or nil,
                     prevBaseline = regDiff and regDiff.previousBaseline or nil,
                 })
             end)
@@ -41547,7 +42203,9 @@ do
         put({key="Unified_Deep_Core_Pro.json",kind="json",data=proDoc})
 
         v7Handoff=IN.enrichAiHandoff(v7Handoff,{
-            session=sid,unifiedPro=proDoc,sixAxis=c.sixAxis,qualityGate=gameplayInsights.dataQualityGate,
+            session=sid,callsTotal=#calls,unifiedPro=proDoc,sixAxis=c.sixAxis,qualityGate=gameplayInsights.dataQualityGate,
+            dataIntegrity=dataIntegrity,integritySuite25=integritySuite25,
+            fullReportCounts={callsTotal=#calls,rawLines=#lines,rawEvents=rawStats.events,remotesKnown=#c.known},
             exportIntegrity=preExpIntegrity,regDiff=regDiff,moduleProfiler=modProf,v8Summary=c.v8Summary,v9Summary=c.v9Summary,
             v10Summary=c.v10Summary,v11Summary=c.v11Summary,
         })
@@ -41585,10 +42243,15 @@ do
         })
         c.exportIntegrity=expIntegrity
         proDoc.exportIntegrity=expIntegrity
-        proDoc.supportingSystems["12_offlineZipAuditV3"].filesCount=#files+1
-        proDoc.supportingSystems["12_offlineZipAuditV3"].exportIntegrityStatus=expIntegrity.status
-        proDoc.unifiedEngines["12_unifiedExportEngine"].filesVerified=expIntegrity.filesVerified+1
-        proDoc.unifiedEngines["12_unifiedExportEngine"].status=expIntegrity.status
+        -- FIX-04: boc kiem tra nil tranh crash khi proDoc khong co supportingSystems/unifiedEngines
+        if type(proDoc)=="table" and type(proDoc.supportingSystems)=="table" and type(proDoc.supportingSystems["12_offlineZipAuditV3"])=="table" then
+            proDoc.supportingSystems["12_offlineZipAuditV3"].filesCount=#files+1
+            proDoc.supportingSystems["12_offlineZipAuditV3"].exportIntegrityStatus=expIntegrity.status
+        end
+        if type(proDoc)=="table" and type(proDoc.unifiedEngines)=="table" and type(proDoc.unifiedEngines["12_unifiedExportEngine"])=="table" then
+            proDoc.unifiedEngines["12_unifiedExportEngine"].filesVerified=(expIntegrity.filesVerified or 0)+1
+            proDoc.unifiedEngines["12_unifiedExportEngine"].status=expIntegrity.status
+        end
         put({key="Export_Integrity_V11.json",kind="json",data=expIntegrity})
         V.lastExport={at=U.utc(),files=files,ok=#bad==0,verify=ver,disk=dst,exportIntegrity=expIntegrity,completeness=completeness,benchmark=bench,reference=c.refCmp,redaction=redaction,behavior=c.behavior.summary,dossier=c.dossier,clock=clk,functionVerification=c.verifier and c.verifier.summary,actionsCount=c.actionLog and c.actionLog.total,insights=gameplayInsights,heatmap=c.heatmap,actionLog=c.actionLog,verifier=c.verifier,remoteDeep=c.remoteDeep,regressionDiff=regDiff,v7Deep=v7Deep,v7Kg=v7Kg,v7Handoff=v7Handoff,v8Summary=c.v8Summary,v9Summary=c.v9Summary,v10Summary=c.v10Summary,v11Summary=c.v11Summary,sixAxis=c.sixAxis,unifiedPro=c.unifiedPro}
         if #bad>0 then
