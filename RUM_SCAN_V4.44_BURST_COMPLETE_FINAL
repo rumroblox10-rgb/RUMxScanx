@@ -1,7 +1,19 @@
+-- V4.45 PRO HARDENED: cho game tai xong (an toan cho autoexec/mobile) + khai bao _H dung cap top-level (tranh loi nil-index o ban V4.44 cu va giam bien local main_chunk xuong ~145/200)
+if not game:IsLoaded() then
+    pcall(function() game.Loaded:Wait() end)
+end
+local _H = {}
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    local t0LP = os.clock()
+    while not LocalPlayer and (os.clock() - t0LP) < 10 do
+        task.wait(0.1)
+        LocalPlayer = Players.LocalPlayer
+    end
+end
 if not LocalPlayer then
     warn("[RUM Scanner] Chi chay duoc tren Roblox client.")
     return
@@ -11,6 +23,26 @@ if not playerGui then
     warn("[RUM Scanner] Khong the truy cap PlayerGui.")
     return
 end
+
+-- Chon noi gan ScreenGui ben vung: uu tien gethui() -> CoreGui -> PlayerGui (tranh bi game xoa UI khi respawn/quet PlayerGui)
+local function resolveUiHost()
+    if type(gethui) == "function" then
+        local okH, h = pcall(gethui)
+        if okH and typeof(h) == "Instance" then return h end
+    end
+    local okC, cg = pcall(function() return game:GetService("CoreGui") end)
+    if okC and typeof(cg) == "Instance" then
+        local okProbe = pcall(function()
+            local probe = Instance.new("Folder")
+            probe.Name = "__RUM_UI_PROBE__"
+            probe.Parent = cg
+            probe:Destroy()
+        end)
+        if okProbe then return cg end
+    end
+    return playerGui
+end
+local uiHost = resolveUiHost()
 
 local previousCleanup
 pcall(function()
@@ -22,9 +54,13 @@ pcall(function()
         if type(env.RUMScannerV2Close) == "function" then pcall(env.RUMScannerV2Close) end
     end
 end)
-for _, name in ipairs({"RUM_GameScanner_V2", "RUM_GameScanner_V3", "RUM_GameScanner_OneFile"}) do
-    local old = playerGui:FindFirstChild(name)
-    if old then pcall(function() old:Destroy() end) end
+for _, container in ipairs({uiHost, playerGui}) do
+    if typeof(container) == "Instance" then
+        for _, name in ipairs({"RUM_GameScanner_V2", "RUM_GameScanner_V3", "RUM_GameScanner_OneFile"}) do
+            local old = container:FindFirstChild(name)
+            if old then pcall(function() old:Destroy() end) end
+        end
+    end
 end
 
 -- =====================================================================
@@ -38,7 +74,6 @@ end
 --   Tests   : bo kiem thu hoi quy chay-tai-runtime. Chua bam chay = chua co ket qua; khong tu bao PASS.
 -- =====================================================================
 local RUM=(function()
-local _H={} -- CORE01-fix: bo nho dai han cho cac helper ham von la local rieng le, dua ve 1 bang de giam so bien local cap main-chunk (xem Luau 200-local limit); KHONG doi logic ben trong cac ham.
 local C={VERSION="11.5-unified-deep-core-pro-qa"}
 local HttpService=game:GetService("HttpService")
 local PLACE=tostring(game.PlaceId)
@@ -1446,7 +1481,7 @@ function _H.detailsFor(inst,diag)
         ((okTags and #tags>0) and tags or nil)
 end
 
-local screen=create("ScreenGui",playerGui,{
+local screen=create("ScreenGui",uiHost,{
     Name="RUM_GameScanner_OneFile",ResetOnSpawn=false,
     IgnoreGuiInset=false,DisplayOrder=1000,ZIndexBehavior=Enum.ZIndexBehavior.Sibling,
 })
@@ -1471,7 +1506,7 @@ local brand=create("Frame",header,{Position=UDim2.fromOffset(16,15),Size=UDim2.f
 corner(brand,9)
 textLabel(brand,"R",UDim2.fromScale(0,0),UDim2.fromScale(1,1),{TextSize=20,Font=Enum.Font.GothamBold,TextXAlignment=Enum.TextXAlignment.Center})
 textLabel(header,"RUM / Gameplay Scanner",UDim2.fromOffset(60,11),UDim2.new(1,-260,0,25),{Font=Enum.Font.GothamBold,TextSize=19})
-textLabel(header,"RUM V11.5 — UNIFIED DEEP CORE PRO QA · 5 Deep QA Engines · 8 QA Subsystems",UDim2.fromOffset(61,35),UDim2.new(1,-260,0,17),{TextSize=11,TextColor3=PALETTE.muted})
+textLabel(header,"RUM V4.45 PRO HARDENED · Passive Remote V4.12 · Auto-Fuzz & Burst QA · 25 Integrity",UDim2.fromOffset(61,35),UDim2.new(1,-260,0,17),{TextSize=11,TextColor3=PALETTE.muted})
 local closeBtn=button(header,"×",UDim2.new(1,-46,0,16),UDim2.fromOffset(30,30),PALETTE.subpanel)
 closeBtn.TextSize=20
 local scanPanel=create("Frame",main,{Position=UDim2.fromOffset(16,64),Size=UDim2.new(1,-32,0,64),BackgroundColor3=PALETTE.panel,BorderSizePixel=0})
@@ -4132,20 +4167,42 @@ local function inspectBufferDeep(buf)
         local okU32,u32=pcall(buffer.readu32,buf,0)
         if okU32 and u32~=nil then info.u32le=u32 end
     end
-    -- Extract first printable ASCII identifier token inside binary header (e.g. ByteNet/Zap/BridgeNet2)
-    local asc={}
-    for i=0,math.min(len-1,47) do
+    if len>=5 and type(buffer.readf32)=="function" then
+        local okF,f32=pcall(buffer.readf32,buf,1)
+        if okF and type(f32)=="number" and f32==f32 and math.abs(f32)<1e9 then info.f32At1=roundTo(f32,3) end
+    end
+    -- V4.45: Quet sau toi 96 byte dau de trich xuat da chuoi ASCII, headHex & phan loai entropy
+    local scanLim=math.min(len-1,95)
+    local hexParts,tokens,curAsc={}, {}, {}
+    local printableCnt,zeroCnt,uniqBytes,uniqCnt=0,0,{},0
+    for i=0,scanLim do
         local okB,b=pcall(buffer.readu8,buf,i)
         if not okB then break end
-        if (b>=65 and b<=90) or (b>=97 and b<=122) or (b>=48 and b<=57) or b==95 then
-            asc[#asc+1]=string.char(b)
-        elseif #asc>=3 then
-            break
+        if i<16 then hexParts[#hexParts+1]=string.format("%02x",b) end
+        if b==0 then zeroCnt=zeroCnt+1 end
+        if not uniqBytes[b] then uniqBytes[b]=true;uniqCnt=uniqCnt+1 end
+        if b>=32 and b<=126 then printableCnt=printableCnt+1 end
+        if (b>=65 and b<=90) or (b>=97 and b<=122) or (b>=48 and b<=57) or b==95 or b==45 then
+            curAsc[#curAsc+1]=string.char(b)
         else
-            asc={}
+            if #curAsc>=3 and #tokens<6 then
+                tokens[#tokens+1]=table.concat(curAsc):sub(1,32)
+            end
+            curAsc={}
         end
     end
-    if #asc>=3 then info.asciiToken=table.concat(asc):sub(1,32) end
+    if #curAsc>=3 and #tokens<6 then tokens[#tokens+1]=table.concat(curAsc):sub(1,32) end
+    info.headHex=table.concat(hexParts)
+    if #tokens>0 then
+        info.asciiToken=tokens[1]
+        if #tokens>1 then info.asciiTokens=tokens end
+    end
+    local scanned=scanLim+1
+    local printRatio=printableCnt/math.max(1,scanned)
+    local uniqRatio=uniqCnt/math.max(1,scanned)
+    if printRatio>=0.75 then info.entropyClass="text_like"
+    elseif scanned>=24 and uniqRatio>=0.85 and zeroCnt==0 then info.entropyClass="compressed_or_encrypted"
+    else info.entropyClass="structured_binary" end
     return info
 end
 M.inspectBufferDeep=inspectBufferDeep
@@ -4537,6 +4594,16 @@ function M.memTrim(reason)
         for _=1,cut do table.remove(comm.bindableCalls,1) end
         trimmed=trimmed+cut
     end
+    -- V4.45: Don token tuong quan qua han (>10s) trong comm.outByToken de chong ro ri RAM
+    if type(comm.outByToken)=="table" then
+        local nowT=os.clock()
+        for tk,ref in pairs(comm.outByToken) do
+            if type(ref)~="table" or (nowT-(ref.c or 0))>10 then
+                comm.outByToken[tk]=nil
+                trimmed=trimmed+1
+            end
+        end
+    end
     if trimmed>0 then pb.memTrims=pb.memTrims+1;pcall(collectgarbage,"step",200) end
     return trimmed
 end
@@ -4789,7 +4856,7 @@ local function liveLine(dir,name,text)
     if closed or not modlog.liveReady or isNoisyName(name) then return end
     RUM.Storage.append(modlog.liveFile,("[%s] %s %s\n"):format(os.date("%X"),dir,tostring(text):sub(1,600)))
 end
-local MOD_FUNCS={"Invoke","Fire","Send","Emit","Call","Request","FireServer","InvokeServer","SendToServer","Function","Event","Get"}
+local MOD_FUNCS={"Invoke","Fire","Send","Emit","Call","Request","FireServer","InvokeServer","SendToServer","Function","Event","Get","send","fire","invoke","call","emit","request","fireServer","invokeServer"}
 local function recordMod(fname,args,res,caller)
     if not alive() then return end
     local first=args[1]
@@ -4890,6 +4957,14 @@ function M.collectExtra(yield)
     return out
 end
 
+local function safeIsFrozen(tbl)
+    if type(tbl)~="table" then return true end
+    if type(table.isfrozen)~="function" then return false end
+    local ok,f=pcall(table.isfrozen,tbl)
+    return ok and f==true
+end
+M.safeIsFrozen=safeIsFrozen
+
 function M.startModuleHook()
     if type(writefile)=="function" and type(appendfile)=="function" then
         modlog.liveReady=(RUM.Storage.write(modlog.liveFile,"",{raw=true}))
@@ -4901,46 +4976,88 @@ function M.startModuleHook()
     end}
     task.spawn(function()
         local ok,err=pcall(function()
-            local RS=game:GetService("ReplicatedStorage")
-            local NET_NAMES={remotes=true,network=true,net=true,bridgenet=true,bridgenet2=true,bytenet=true,comm=true,packet=true,remoteservice=true,networker=true,networkclient=true,remoteclient=true}
-            local cands={}
-            local okD,descs=pcall(function() return RS:GetDescendants() end)
-            if okD and type(descs)=="table" then
-                for _,inst in ipairs(descs) do
-                    if inst:IsA("ModuleScript") then
-                        local nl=inst.Name:lower()
-                        if NET_NAMES[nl] or nl:find("remote",1,true) or nl:find("network",1,true) or nl:find("bridgenet",1,true) or nl:find("bytenet",1,true) then
-                            cands[#cands+1]=inst
-                            if #cands>=8 then break end
+            local NET_NAMES={remotes=true,network=true,net=true,bridgenet=true,bridgenet2=true,bytenet=true,zap=true,warp=true,red=true,knit=true,comm=true,packet=true,packets=true,remoteservice=true,networker=true,networkclient=true,remoteclient=true}
+            local cands,seenMod={}, {}
+            local function considerMod(inst)
+                if #cands>=16 or seenMod[inst] or typeof(inst)~="Instance" or not inst:IsA("ModuleScript") then return end
+                local pth=safePath(inst)
+                if pth:find("^CoreGui") or pth:find("^CorePackages") or pth:find("PlayerModule",1,true) then return end
+                local nl=inst.Name:lower()
+                if NET_NAMES[nl] or nl:find("remote",1,true) or nl:find("network",1,true) or nl:find("bridgenet",1,true)
+                    or nl:find("bytenet",1,true) or nl:find("packet",1,true) or nl:find("warp",1,true) or nl:find("zap",1,true) then
+                    seenMod[inst]=true
+                    cands[#cands+1]=inst
+                end
+            end
+            for _,svcName in ipairs({"ReplicatedStorage","ReplicatedFirst"}) do
+                local svc=game:FindFirstChild(svcName)
+                if svc then
+                    local okD,descs=pcall(function() return svc:GetDescendants() end)
+                    if okD and type(descs)=="table" then
+                        for _,inst in ipairs(descs) do
+                            considerMod(inst)
+                            if #cands>=16 then break end
                         end
                     end
                 end
             end
-            if #cands==0 then modlog.status="not_found: khong tim thay module wrapper Remote/Network trong ReplicatedStorage";return end
+            if #cands<16 and type(getloadedmodules)=="function" then
+                local okL,mods=pcall(getloadedmodules)
+                if okL and type(mods)=="table" then
+                    for _,inst in ipairs(mods) do
+                        considerMod(inst)
+                        if #cands>=16 then break end
+                    end
+                end
+            end
+            if #cands==0 then modlog.status="not_found: khong tim thay module wrapper Remote/Network";return end
             modlog.modulesScanned=#cands
             modlog.hookedModules={}
-            for _,mod in ipairs(cands) do
-                local okR,R=pcall(require,mod)
-                if okR and type(R)=="table" and not table.isfrozen(R) then
-                    local modHooked=0
-                    for _,fname in ipairs(MOD_FUNCS) do
-                        local orig=rawget(R,fname)
-                        if type(orig)=="function" then
-                            local mpath=tail(safePath(mod),2)
-                            local wrapper=function(...)
-                                local caller=captureCaller()
-                                local snapA=snapArgs(table.pack(...))
-                                local res=table.pack(orig(...))
-                                pcall(recordMod,mpath.."."..fname,snapA,snapArgs(res),caller)
-                                return table.unpack(res,1,res.n)
-                            end
-                            if pcall(function() R[fname]=wrapper end) then
-                                modHooked=modHooked+1
-                                modlog.hooked[#modlog.hooked+1]=mpath.."."..fname
-                                modlog.restore[#modlog.restore+1]=function() if rawget(R,fname)==wrapper then R[fname]=orig end end
+            local function hookTableMethods(tbl,prefix,depth,visited)
+                if depth>2 or type(tbl)~="table" or visited[tbl] or safeIsFrozen(tbl) then return 0 end
+                visited[tbl]=true
+                local hookedHere=0
+                for _,fname in ipairs(MOD_FUNCS) do
+                    local orig=rawget(tbl,fname)
+                    if type(orig)=="function" then
+                        local fullName=prefix.."."..fname
+                        local wrapper=function(...)
+                            if closed then return orig(...) end
+                            local caller=captureCaller()
+                            local snapA=snapArgs(table.pack(...))
+                            local okC,resOrErr=pcall(function(...) return table.pack(orig(...)) end,...)
+                            if okC then
+                                pcall(recordMod,fullName,snapA,snapArgs(resOrErr),caller)
+                                return table.unpack(resOrErr,1,resOrErr.n)
+                            else
+                                pcall(recordMod,fullName..":ERR",snapA,{[1]=tostring(resOrErr),n=1},caller)
+                                error(resOrErr,0)
                             end
                         end
+                        if pcall(function() tbl[fname]=wrapper end) then
+                            hookedHere=hookedHere+1
+                            modlog.hooked[#modlog.hooked+1]=fullName
+                            modlog.restore[#modlog.restore+1]=function() if rawget(tbl,fname)==wrapper then tbl[fname]=orig end end
+                        end
                     end
+                end
+                if depth<2 then
+                    local subScanned=0
+                    for k,v in next,tbl do
+                        if type(k)=="string" and type(v)=="table" and not visited[v] and not safeIsFrozen(v) then
+                            subScanned=subScanned+1
+                            if subScanned>24 then break end
+                            hookedHere=hookedHere+hookTableMethods(v,prefix.."."..k,depth+1,visited)
+                        end
+                    end
+                end
+                return hookedHere
+            end
+            for _,mod in ipairs(cands) do
+                local okR,R=pcall(require,mod)
+                if okR and type(R)=="table" then
+                    local mpath=tail(safePath(mod),2)
+                    local modHooked=hookTableMethods(R,mpath,1,{})
                     if modHooked>0 then modlog.hookedModules[#modlog.hookedModules+1]=safePath(mod) end
                 end
             end
@@ -5054,7 +5171,12 @@ local function recordOut(remote,cls,method,args,ret,caller,via,dur,errText)
     local corrToken=extractCorrelationToken(args)
     local fpHash=computePayloadFingerprint(args,subCmd)
     r.fingerprints=r.fingerprints or {}
-    r.fingerprints[fpHash]=(r.fingerprints[fpHash] or 0)+1
+    if r.fingerprints[fpHash] then
+        r.fingerprints[fpHash]=r.fingerprints[fpHash]+1
+    else
+        local fpCnt=0;for _ in pairs(r.fingerprints) do fpCnt=fpCnt+1 end
+        if fpCnt<64 then r.fingerprints[fpHash]=1 else r.fingerprintsOverflow=(r.fingerprintsOverflow or 0)+1 end
+    end
     pcall(updateSubProfile,r,subCmd,"out",pBytes,caller,nil)
 
     -- V4.11 PASSIVE BURST COALESCING: gom cac goi trung lap tan suat cao (>8Hz, khong doi state)
@@ -5106,14 +5228,27 @@ local function recordOut(remote,cls,method,args,ret,caller,via,dur,errText)
     comm.lastOut=recRef
     comm.recentOuts[#comm.recentOuts+1]=recRef
     while #comm.recentOuts>24 do table.remove(comm.recentOuts,1) end
-    -- V4.11 Per-Remote & Token Ring Buffers (chong troi du lieu khi remote khac spam)
+    -- V4.45 Bounded Per-Remote & Token Ring Buffers (chong troi du lieu + chong ro ri RAM)
     comm.outByRemote=comm.outByRemote or {}
     local rList=comm.outByRemote[path]
-    if not rList then rList={};comm.outByRemote[path]=rList end
-    rList[#rList+1]=recRef
-    while #rList>8 do table.remove(rList,1) end
+    if not rList then
+        local rkCnt=0;for _ in pairs(comm.outByRemote) do rkCnt=rkCnt+1 end
+        if rkCnt<256 then rList={};comm.outByRemote[path]=rList end
+    end
+    if rList then
+        rList[#rList+1]=recRef
+        while #rList>8 do table.remove(rList,1) end
+    end
     if corrToken then
         comm.outByToken=comm.outByToken or {}
+        comm.outByTokenOrder=comm.outByTokenOrder or {}
+        if comm.outByToken[corrToken]==nil then
+            comm.outByTokenOrder[#comm.outByTokenOrder+1]=corrToken
+            while #comm.outByTokenOrder>256 do
+                local oldTk=table.remove(comm.outByTokenOrder,1)
+                if oldTk~=nil then comm.outByToken[oldTk]=nil end
+            end
+        end
         comm.outByToken[corrToken]=recRef
     end
     pushEvent(e)
@@ -5244,35 +5379,35 @@ local function recordIn(remote,args,ret,imethod)
 end
 
 local attached=setmetatable({},{__mode="k"})
-local invHooked=setmetatable({},{__mode="k"})
--- V11.4 FIX #3: RemoteFunction/BindableFunction ma chua hook duoc callback
--- (vi game chua gan OnClientInvoke/OnInvoke luc scanner quet toi) duoc dua
--- vao day de THU LAI dinh ky (xem M.retryPendingInvokes, goi tu M.start()),
--- thay vi bo cuoc vinh vien nhu ban cu.
+local invHooked=setmetatable({},{__mode="k"})       -- inst -> hooked callback function ref (phat hien game gan lai callback moi)
+local watchedInvoke=setmetatable({},{__mode="k"})   -- inst -> propName (kiem tra dinh ky ca chua co lan bi thay doi)
 local pendingInvoke=setmetatable({},{__mode="k"})
--- Hook CHINH ham callback cua game (khong ghi de thuoc tinh), goi ham goc va
--- tra ve nguyen gia tri. Dung chung cho CA HAI: RemoteFunction.OnClientInvoke
--- VA BindableFunction.OnInvoke (truoc day BindableFunction hoan toan KHONG
--- duoc hook du da duoc liet ke trong REMOTE_CLASS/GAMEPLAY nhu the co theo doi).
 local function attachInvokeLike(inst,propName,imethodLabel)
-    if invHooked[inst] then pendingInvoke[inst]=nil;return true end
+    watchedInvoke[inst]=propName
     if not RUM.V11.hookInvokeCb then return false end
     if type(getcallbackvalue)~="function" or type(hookfunction)~="function" then return false end
     local okc,cb=pcall(getcallbackvalue,inst,propName)
     if not okc or type(cb)~="function" then
-        pendingInvoke[inst]=propName -- chua co callback luc nay -> thu lai sau, khong phai loi
+        pendingInvoke[inst]=propName
         return false
     end
-    invHooked[inst]=true
+    if invHooked[inst]==cb then pendingInvoke[inst]=nil;return true end
+    invHooked[inst]=cb
     pendingInvoke[inst]=nil
     local old
     local wrapf=newcclosure or function(f) return f end
     local okh=pcall(function()
         old=hookfunction(cb,wrapf(function(...)
+            if closed then return old(...) end
             local a=table.pack(...)
-            local res=table.pack(old(...))
-            if alive() then task.defer(recordIn,inst,snapArgs(a),snapArgs(res),imethodLabel) end
-            return table.unpack(res,1,res.n)
+            local okR,resOrErr=pcall(function(...) return table.pack(old(...)) end,...)
+            if okR then
+                if alive() then task.defer(recordIn,inst,snapArgs(a),snapArgs(resOrErr),imethodLabel) end
+                return table.unpack(resOrErr,1,resOrErr.n)
+            else
+                if alive() then task.defer(recordIn,inst,snapArgs(a),{[1]="ERROR:"..tostring(resOrErr):sub(1,140),n=1},imethodLabel..":ERR") end
+                error(resOrErr,0)
+            end
         end))
     end)
     if not okh or not old then invHooked[inst]=nil;pendingInvoke[inst]=propName;return false end
@@ -5280,16 +5415,17 @@ local function attachInvokeLike(inst,propName,imethodLabel)
 end
 function M.attachInvoke(inst) return attachInvokeLike(inst,"OnClientInvoke","OnClientInvoke") end
 function M.attachBindableInvoke(inst) return attachInvokeLike(inst,"OnInvoke","OnInvoke") end
--- Goi dinh ky tu M.start(): thu lai hook callback cho moi RemoteFunction/
--- BindableFunction con dang cho (xem pendingInvoke o tren).
 function M.retryPendingInvokes()
     local n=0
-    for inst,propName in pairs(pendingInvoke) do
+    for inst,propName in pairs(watchedInvoke) do
         n=n+1
-        if n>500 then break end -- an toan: khong duyet qua nhieu trong 1 lan goi
+        if n>500 then break end
         local okP,stillHere=pcall(function() return inst and inst.Parent~=nil end)
-        if not okP or not stillHere then pendingInvoke[inst]=nil
-        else pcall(attachInvokeLike,inst,propName,propName) end
+        if not okP or not stillHere then
+            watchedInvoke[inst]=nil;pendingInvoke[inst]=nil;invHooked[inst]=nil
+        else
+            pcall(attachInvokeLike,inst,propName,propName)
+        end
     end
 end
 function M.attach(inst)
@@ -5311,7 +5447,15 @@ function M.attach(inst)
                 if #comm.bindableCalls>=2000 then comm.bindableDropped=comm.bindableDropped+1;return end
                 local a=table.pack(...)
                 local okS,s=pcall(serArgs,a)
-                comm.bindableCalls[#comm.bindableCalls+1]={t=roundTo(os.clock()-comm.startedAt,3),clock=roundTo(os.clock(),3),path=pth,argc=a.n or #a,argsText=(okS and s or "?"):sub(1,160)}
+                local subC,subK=extractSubCommand(a)
+                local okB,pB=pcall(estArgsBytes,a)
+                comm.bindableCalls[#comm.bindableCalls+1]={
+                    t=roundTo(os.clock()-comm.startedAt,3),clock=roundTo(os.clock(),3),path=pth,
+                    argc=a.n or #a,subCommand=subC,subCommandKind=subK,
+                    fingerprint=computePayloadFingerprint(a,subC),
+                    payloadBytes=(okB and type(pB)=="number") and pB or 0,
+                    args=encodeArgs(a),argsText=(okS and s or "?"):sub(1,200)
+                }
             end)
         end)
     end
@@ -5320,7 +5464,7 @@ end
 function M.inspectListeners(inst)
     if typeof(inst)~="Instance" then return nil end
     local cn=inst.ClassName
-    local info={className=cn,attachedByRum=(attached[inst]==true or invHooked[inst]==true)}
+    local info={className=cn,attachedByRum=(attached[inst]==true or invHooked[inst]~=nil)}
     if cn=="RemoteEvent" or cn=="UnreliableRemoteEvent" then
         if type(getconnections)=="function" then
             local ok,connsList=pcall(getconnections,inst.OnClientEvent)
@@ -5343,7 +5487,7 @@ function M.inspectListeners(inst)
         end
     elseif cn=="RemoteFunction" or cn=="BindableFunction" then
         local propName=(cn=="RemoteFunction") and "OnClientInvoke" or "OnInvoke"
-        info.callbackHooked=(invHooked[inst]==true)
+        info.callbackHooked=(invHooked[inst]~=nil)
         if type(getcallbackvalue)=="function" then
             local okC,cb=pcall(getcallbackvalue,inst,propName)
             info.callbackBound=(okC and type(cb)=="function")
@@ -5529,19 +5673,14 @@ function M.start()
             end
         end
     end)
+    local wrap=newcclosure or function(f) return f end
+    local ncThreads=setmetatable({},{__mode="k"})
+    local hookedDirectFns={}
+    local ncOk=false
     if type(hookmetamethod)~="function" or type(getnamecallmethod)~="function" then
-        comm.hook="unavailable: executor khong co hookmetamethod/getnamecallmethod (chi ghi server->client OnClientEvent)"
+        comm.hook="unavailable: executor khong co hookmetamethod/getnamecallmethod (chuyen sang directHook/OnClientEvent)"
     else
-        local wrap=newcclosure or function(f) return f end
         local oldNC
-        local ncThreads=setmetatable({},{__mode="k"})
-        -- V11.4 FIX #1 (an toan nghiem trong): __namecall chan MOI lenh goi
-        -- kieu obj:Method() trong TOAN BO client, khong chi remote. Neu
-        -- hookmetamethod tra ve oldNC khong phai ham (rat hiem, nhung tung
-        -- executor co the loi), goi thang oldNC(...) se lam SAP toan bo lenh
-        -- goi method cua CA GAME (khong chi script nay). callOriginal() luon
-        -- kiem tra kieu truoc khi goi; neu khong hop le thi tra ve nil mot
-        -- cach AN TOAN (mat 1 lenh goi) thay vi crash toan client.
         local function callOriginal(selfObj,...)
             if type(oldNC)=="function" then return oldNC(selfObj,...) end
             capture.oldNCInvalidCalls=(capture.oldNCInvalidCalls or 0)+1
@@ -5549,6 +5688,7 @@ function M.start()
         end
         local ok,err=pcall(function()
             oldNC=hookmetamethod(game,"__namecall",wrap(function(self,...)
+                if closed then return callOriginal(self,...) end
                 local method=getnamecallmethod()
                 capture.namecallSeen=capture.namecallSeen+1
                 local isOut=alive() and (method=="FireServer" or method=="InvokeServer")
@@ -5560,17 +5700,14 @@ function M.start()
                         capture.hookEntered=capture.hookEntered+1
                         local caller=captureCaller()
                         local snapA=snapArgs(table.pack(...))
-                        if setnamecallmethod then setnamecallmethod(method) end
                         local co=coroutine.running()
                         if method=="InvokeServer" then
                             ncThreads[co]=true
                             local t0=os.clock()
-                            -- V11.6 FIX: InvokeServer co the throw (server tu choi/mat ket noi/timeout).
-                            -- Truoc day goi callOriginal() khong pcall => loi nay lam hook thoat som,
-                            -- khong bao gio ghi nhan duoc (RemoteFunction "ket qua va loi" bi mat hoan
-                            -- toan trong truong hop that bai). Boc pcall, ghi nhan, roi error() lai
-                            -- NGUYEN VAN gia tri loi goc de script goi thuc su khong thay doi hanh vi.
-                            local okInv,resOrErr=pcall(function(...) return table.pack(callOriginal(self,...)) end,...)
+                            local okInv,resOrErr=pcall(function(...)
+                                if setnamecallmethod then setnamecallmethod(method) end
+                                return table.pack(callOriginal(self,...))
+                            end,...)
                             local dur=os.clock()-t0
                             ncThreads[co]=nil
                             if okInv then
@@ -5583,11 +5720,14 @@ function M.start()
                             end
                         end
                         task.defer(M.safeOut,self,cn,method,snapA,nil,caller,"namecall")
-                        if setnamecallmethod then setnamecallmethod(method) end
                         ncThreads[co]=true
-                        local res=table.pack(callOriginal(self,...))
+                        local okFire,resFire=pcall(function(...)
+                            if setnamecallmethod then setnamecallmethod(method) end
+                            return table.pack(callOriginal(self,...))
+                        end,...)
                         ncThreads[co]=nil
-                        return table.unpack(res,1,res.n)
+                        if okFire then return table.unpack(resFire,1,resFire.n) end
+                        error(resFire,0)
                     end
                 end
                 return callOriginal(self,...)
@@ -5595,69 +5735,80 @@ function M.start()
         end)
         if ok and type(oldNC)~="function" then
             ok=false
-            err="hookmetamethod tra ve 'old' khong phai ham (oldNC_invalid) -- da bat trong callOriginal() de khong crash ca client, nhung hook nay KHONG dang tin cay"
+            err="hookmetamethod tra ve 'old' khong phai ham (oldNC_invalid)"
         end
+        ncOk=ok
         comm.hook=ok and "hookmetamethod (quan sat thu dong, khong gui lai)" or ("hook loi: "..tostring(err))
         if ok then
-            -- tham do: 1 namecall vo hai; neu bo dem khong tang thi hook khong chay that
             local before=capture.namecallSeen
             pcall(function() return game:GetService("Players") end)
             capture.hookVerified=capture.namecallSeen>before
             comm.hookLastVerifiedClock=os.clock()
             comm.hookDegraded=false
-            -- Ghi nhan Remote goc (V10.12): hook them chinh ham FireServer/InvokeServer de bat loi goi truc tiep remote.FireServer(remote,...) / ham da tach
-            comm.directHook="unavailable: thieu hookfunction"
-            if RUM.V11.enabled==false then
-                comm.directHook="disabled: chế độ tương thích V10.9 ("..tostring(RUM.V11.compatReason or RUM.V11.rolledBack)..")"
-            elseif type(hookfunction)=="function" then
-                local okN,nOk,nFail=true,0,0
-                local function hookDirect(cn,method)
-                    local okI,inst=pcall(Instance.new,cn)
-                    if not okI or typeof(inst)~="Instance" then nFail=nFail+1;return end
-                    local okF,fn=pcall(function() return inst[method] end)
-                    pcall(function() inst:Destroy() end)
-                    if not okF or type(fn)~="function" then nFail=nFail+1;return end
-                    local old
-                    local okH=pcall(function()
-                        old=hookfunction(fn,wrap(function(self,...)
-                            if alive() and RUM.V11.enabled~=false and not ncThreads[coroutine.running()] then
-                                local own=checkcaller and checkcaller()
-                                local okc,c2=pcall(function() return typeof(self)=="Instance" and self.ClassName or nil end)
-                                if not own and okc and c2==cn then
-                                    capture.hookEntered=capture.hookEntered+1
-                                    capture.directEntered=capture.directEntered+1
-                                    local caller=captureCaller()
-                                    local snapA=snapArgs(table.pack(...))
-                                    if method=="InvokeServer" then
-                                        local t0=os.clock()
-                                        -- V11.6 FIX: dong bo voi nhanh namecall o tren -- InvokeServer
-                                        -- loi (throw) truoc day cung bi mat o day, khong ghi nhan duoc.
-                                        local okInv,resOrErr=pcall(function(...) return table.pack(old(self,...)) end,...)
-                                        local dur=os.clock()-t0
-                                        if okInv then
-                                            local res=resOrErr
-                                            task.defer(M.safeOut,self,cn,method,snapA,snapArgs(res),caller,"direct",dur)
-                                            return table.unpack(res,1,res.n)
-                                        else
-                                            task.defer(M.safeOut,self,cn,method,snapA,nil,caller,"direct",dur,tostring(resOrErr))
-                                            error(resOrErr,0)
-                                        end
-                                    end
-                                    task.defer(M.safeOut,self,cn,method,snapA,nil,caller,"direct")
+        end
+    end
+    -- V4.45: hookDirect chay DOC LAP voi hookmetamethod -> vua bat loi goi truc tiep, vua lam du phong khi hookmetamethod thieu/loi
+    comm.directHook="unavailable: thieu hookfunction"
+    if RUM.V11.enabled==false then
+        comm.directHook="disabled: chế độ tương thích V10.9 ("..tostring(RUM.V11.compatReason or RUM.V11.rolledBack)..")"
+    elseif type(hookfunction)=="function" then
+        local nOk,nFail=0,0
+        local function hookDirect(cn,method)
+            local okI,inst=pcall(Instance.new,cn)
+            if not okI or typeof(inst)~="Instance" then nFail=nFail+1;return end
+            local okF,fn=pcall(function() return inst[method] end)
+            pcall(function() inst:Destroy() end)
+            if not okF or type(fn)~="function" then nFail=nFail+1;return end
+            local old
+            local okH=pcall(function()
+                old=hookfunction(fn,wrap(function(self,...)
+                    if closed then return old(self,...) end
+                    if alive() and RUM.V11.enabled~=false and not ncThreads[coroutine.running()] then
+                        local own=checkcaller and checkcaller()
+                        local okc,c2=pcall(function() return typeof(self)=="Instance" and self.ClassName or nil end)
+                        if not own and okc and c2==cn then
+                            capture.hookEntered=capture.hookEntered+1
+                            capture.directEntered=capture.directEntered+1
+                            local caller=captureCaller()
+                            local snapA=snapArgs(table.pack(...))
+                            if method=="InvokeServer" then
+                                local t0=os.clock()
+                                local okInv,resOrErr=pcall(function(...) return table.pack(old(self,...)) end,...)
+                                local dur=os.clock()-t0
+                                if okInv then
+                                    local res=resOrErr
+                                    task.defer(M.safeOut,self,cn,method,snapA,snapArgs(res),caller,"direct",dur)
+                                    return table.unpack(res,1,res.n)
+                                else
+                                    task.defer(M.safeOut,self,cn,method,snapA,nil,caller,"direct",dur,tostring(resOrErr))
+                                    error(resOrErr,0)
                                 end
-                            elseif ncThreads[coroutine.running()] then
-                                capture.directSkippedDup=capture.directSkippedDup+1
                             end
-                            return old(self,...)
-                        end))
-                    end)
-                    if okH and old then nOk=nOk+1 else nFail=nFail+1 end
-                end
-                hookDirect("RemoteEvent","FireServer")
-                hookDirect("RemoteFunction","InvokeServer")
-                hookDirect("UnreliableRemoteEvent","FireServer")
-                comm.directHook=nOk>0 and ("hookfunction: %d/%d ham FireServer/InvokeServer (goi truc tiep; chong ghi trung voi namecall)"):format(nOk,nOk+nFail) or "hookfunction loi: khong hook duoc ham nao"
-            end
+                            task.defer(M.safeOut,self,cn,method,snapA,nil,caller,"direct")
+                        end
+                    elseif ncThreads[coroutine.running()] then
+                        capture.directSkippedDup=capture.directSkippedDup+1
+                    end
+                    return old(self,...)
+                end))
+            end)
+            if okH and old then
+                nOk=nOk+1
+                hookedDirectFns[#hookedDirectFns+1]=fn
+            else nFail=nFail+1 end
+        end
+        hookDirect("RemoteEvent","FireServer")
+        hookDirect("RemoteFunction","InvokeServer")
+        hookDirect("UnreliableRemoteEvent","FireServer")
+        comm.directHook=nOk>0 and ("hookfunction: %d/%d ham FireServer/InvokeServer (%s)"):format(nOk,nOk+nFail,ncOk and "bo tro namecall" or "du phong doc lap") or "hookfunction loi: khong hook duoc ham nao"
+        if not ncOk and nOk>0 then
+            comm.hook="directHook fallback ("..tostring(nOk).." ham FireServer/InvokeServer)"
+            capture.hookVerified=true
+        end
+        if type(restorefunction)=="function" and #hookedDirectFns>0 then
+            connections[#connections+1]={Disconnect=function()
+                for _,f in ipairs(hookedDirectFns) do pcall(restorefunction,f) end
+            end}
         end
     end
     -- Tests run manually; startup is not a regression pass.
@@ -6642,7 +6793,23 @@ function M.buildCommunication(timeline)
         local subList={}
         for _,sc in pairs(r.subCommands or {}) do subList[#subList+1]=sc end
         table.sort(subList,function(a,b) return a.calls>b.calls end)
-        list[#list+1]={remoteId=r.remoteId,callers=M.callersOut(r.callers),callersOverflow=r.callersOverflow,paramSchema=M.schemaOut(r),incomingParamSchema=inSchema,subCommands=(#subList>0 and subList or nil),bytesOut=r.bytesOut or 0,bytesIn=r.bytesIn or 0,path=path,className=r.className,outgoing=r.out,incoming=r.inn,returns=r.ret,signatures=sigs,samples=r.samples,
+        local subProfList={}
+        for _,sp in pairs(r.subCommandProfiles or {}) do
+            local rtts={}
+            for _,lv in ipairs(sp.rttSamples or {}) do rtts[#rtts+1]=lv end
+            table.sort(rtts)
+            local p50=#rtts>0 and roundTo(rtts[math.max(1,math.ceil(#rtts*0.50))]*1000,1) or nil
+            local p95=#rtts>0 and roundTo(rtts[math.max(1,math.ceil(#rtts*0.95))]*1000,1) or nil
+            local topCallers={}
+            for ck,cc in pairs(sp.callers or {}) do topCallers[#topCallers+1]={caller=ck,count=cc} end
+            table.sort(topCallers,function(a,b) return a.count>b.count end)
+            while #topCallers>4 do topCallers[#topCallers]=nil end
+            subProfList[#subProfList+1]={name=sp.name,outCalls=sp.outCalls or 0,inEvents=sp.inEvents or 0,bytesOut=sp.bytesOut or 0,bytesIn=sp.bytesIn or 0,rttP50Ms=p50,rttP95Ms=p95,topCallers=(#topCallers>0 and topCallers or nil)}
+        end
+        table.sort(subProfList,function(a,b) return (a.outCalls+a.inEvents)>(b.outCalls+b.inEvents) end)
+        local fpDistinct=0
+        for _ in pairs(r.fingerprints or {}) do fpDistinct=fpDistinct+1 end
+        list[#list+1]={remoteId=r.remoteId,callers=M.callersOut(r.callers),callersOverflow=r.callersOverflow,paramSchema=M.schemaOut(r),incomingParamSchema=inSchema,subCommands=(#subList>0 and subList or nil),subCommandProfiles=(#subProfList>0 and subProfList or nil),distinctFingerprints=fpDistinct,coalescedOut=r.coalescedOut or 0,coalescedIn=r.coalescedIn or 0,bytesOut=r.bytesOut or 0,bytesIn=r.bytesIn or 0,path=path,className=r.className,outgoing=r.out,incoming=r.inn,returns=r.ret,signatures=sigs,samples=r.samples,
             firstSeen=r.firstC and roundTo(r.firstC-comm.startedAt,2) or nil,lastSeen=r.lastC and roundTo(r.lastC-comm.startedAt,2) or nil,
             minGapSeconds=gaps[1] and roundTo(gaps[1],2) or nil,medianGapSeconds=gaps[1] and roundTo(gaps[math.ceil(#gaps/2)],2) or nil}
     end
@@ -6729,8 +6896,29 @@ function M.buildCommunication(timeline)
         rttTelemetry.jitterMs=roundTo((p95-p50)*1000,1)
     end
     local elSec=math.max(0.1,os.clock()-comm.startedAt)
+    -- V4.45 Passive Anomaly Detector (chi quan sat, phat hien spam/payload lon/do tre cao/hook suy giam)
+    local passiveAnomalies={}
+    local function addAnom(kind,sev,remotePath,detail)
+        if #passiveAnomalies<40 then
+            passiveAnomalies[#passiveAnomalies+1]={kind=kind,severity=sev,remote=remotePath,detail=detail}
+        end
+    end
+    if comm.hookDegraded then addAnom("HOOK_DEGRADED","HIGH","__namecall","Hook __namecall co dau hieu bi ghi de/ngung hoat dong giua phien.") end
+    if (capture.invokeErrorsSeen or 0)>=3 then addAnom("INVOKE_ERROR_BURST","MEDIUM","*","Ghi nhan "..tostring(capture.invokeErrorsSeen).." loi throw tu InvokeServer.") end
+    if rttTelemetry.p95Ms and rttTelemetry.p95Ms>=1500 then addAnom("HIGH_INVOKE_LATENCY","MEDIUM","*","Do tre phan hoi p95 dat "..tostring(rttTelemetry.p95Ms).."ms.") end
+    for _,r in pairs(comm.remotes) do
+        local span=math.max(1,(r.lastC or comm.startedAt)-(r.firstC or comm.startedAt))
+        local hzOut=(r.out or 0)/span
+        if (r.out or 0)>=30 and hzOut>=15 then
+            addAnom("HIGH_FREQ_SPAM","LOW",r.path,("Tan suat %.1f goi/s (%d goi, da gom %d)."):format(hzOut,r.out,r.coalescedOut or 0))
+        end
+        local avgBOut=(r.out or 0)>0 and ((r.bytesOut or 0)/r.out) or 0
+        if avgBOut>=4096 then
+            addAnom("LARGE_PAYLOAD_SPIKE","MEDIUM",r.path,("Kich thuoc trung binh %.0f B/goi."):format(avgBOut))
+        end
+    end
     local passiveTelemetry={
-        version="4.11-passive-remote-deep",
+        version="4.12-passive-remote-hardened",
         mode="STRICTLY_PASSIVE_OBSERVER",
         totalOutgoingCalls=callsOut,
         totalIncomingEvents=callsIn,
@@ -6745,6 +6933,9 @@ function M.buildCommunication(timeline)
         bytesInPerSec=roundTo(totalBytesIn/elSec,1),
         pairingBreakdown=comm.pairingStats or {},
         rttTelemetry=rttTelemetry,
+        hookDegraded=(comm.hookDegraded==true),
+        invokeErrorsSeen=capture.invokeErrorsSeen or 0,
+        passiveAnomalies=passiveAnomalies,
     }
     M.lastPassiveTelemetry=passiveTelemetry
 
@@ -37679,7 +37870,7 @@ local okV10ui,errV10ui=pcall(function()
                 end}},
             }
             card("BỘ 25 CHỨC NĂNG TOÀN VẸN & QA CHUYÊN SÂU (01..25)", s25Rows)
-            -- V4.11 PASSIVE REMOTE COLLECTION MONITOR CARD
+            -- V4.45 PASSIVE REMOTE COLLECTION & HOOK HEALTH MONITOR CARD
             local prRows = {}
             local cOut, cIn = 0, 0
             local rActive = 0
@@ -37690,23 +37881,25 @@ local okV10ui,errV10ui=pcall(function()
             end
             local pt = V7.lastPassiveTelemetry
             local rttTxt = (pt and pt.rttTelemetry and pt.rttTelemetry.p50Ms) and ("p50=" .. tostring(pt.rttTelemetry.p50Ms) .. "ms · p95=" .. tostring(pt.rttTelemetry.p95Ms) .. "ms") or "chưa có RTT"
+            local anomN = (pt and type(pt.passiveAnomalies) == "table") and #pt.passiveAnomalies or 0
+            local hookBadge = V7.comm.hookDegraded and "DEGRADED" or (V7.capture.hookVerified and "OK" or "LIMITED")
             prRows[#prRows + 1] = {
-                text = ("Thu thập thụ động V4.11: %d Remote hoạt động · Out=%d · In=%d · Gom nhiễu=%d"):format(
-                    rActive, cOut, cIn, (V7.comm.coalescedOut or 0) + (V7.comm.coalescedIn or 0)),
-                color = PALETTE.green,
+                text = ("Thu thập thụ động V4.45: %d Remote · Out=%d · In=%d · Gom nhiễu=%d · Bất thường=%d"):format(
+                    rActive, cOut, cIn, (V7.comm.coalescedOut or 0) + (V7.comm.coalescedIn or 0), anomN),
+                color = (V7.comm.hookDegraded or anomN > 0) and PALETTE.amber or PALETTE.green,
             }
             prRows[#prRows + 1] = {
-                text = ("Dynamic/Nil Remote: +%d/+%d · RTT: %s · Hook: %s"):format(
-                    V7.comm.dynamicRemotesFound or 0, V7.comm.nilRemotesFound or 0, rttTxt,
-                    tostring(V7.comm.hook or "?"):sub(1, 34)),
+                text = ("Hook[%s] · Dyn/Nil: +%d/+%d · RTT: %s · BW: %.0f/%.0f B/s"):format(
+                    hookBadge, V7.comm.dynamicRemotesFound or 0, V7.comm.nilRemotesFound or 0, rttTxt,
+                    (pt and pt.bytesOutPerSec or 0), (pt and pt.bytesInPerSec or 0)),
                 color = PALETTE.text,
                 btns = {{ label = "LÀM MỚI", w = 72, color = PALETTE.blue, fn = function()
                     pcall(V7.buildCommunication, nil)
-                    updateStatus(("Passive Remote V4.11: Out=%d · In=%d · Gom nhiễu=%d"):format(cOut, cIn, (V7.comm.coalescedOut or 0) + (V7.comm.coalescedIn or 0)))
+                    updateStatus(("Passive Remote V4.45 [%s]: Out=%d · In=%d · Gom=%d"):format(hookBadge, cOut, cIn, (V7.comm.coalescedOut or 0) + (V7.comm.coalescedIn or 0)))
                     if UIX.render.fn then pcall(UIX.render.fn) end
                 end}},
             }
-            card("THU THẬP REMOTE THỤ ĐỘNG CHUYÊN SÂU (V4.11 PASSIVE)", prRows)
+            card("THU THẬP REMOTE THỤ ĐỘNG & HOOK HEALTH (V4.45 PRO)", prRows)
         end
         if not okS then
             card("LỖI HIỂN THỊ FUNCTION CENTER",{{text=clipText(tostring(sum),200),color=PALETTE.red}})
@@ -39978,60 +40171,62 @@ do
         local doneCount, okCalls, logicalRejects = 0, 0, 0
         local outcomes = {}
         local t0 = os.clock()
+        local burstCompletedFully, burstEmergencyStopInterrupted = false, false
+        local changedKeys, numericDeltas = {}, {}
 
-        for bi = 1, burstCount do
-            task.spawn(function()
-                local args = deepCopy(sample.args)
-                local n = args.n or #args
-                local okS, resOrErr
-                if isMock and type(mockFn) == "function" then
-                    okS, resOrErr = pcall(mockFn, sample.method, synthState, table.unpack(args, 1, n))
-                elseif sample.method == "InvokeServer" then
-                    okS, resOrErr = pcall(function() return r.fuzzInst:InvokeServer(table.unpack(args, 1, n)) end)
-                else
-                    okS, resOrErr = pcall(function() return r.fuzzInst:FireServer(table.unpack(args, 1, n)) end)
+        local okBurstExec, burstExecErr = pcall(function()
+            for bi = 1, burstCount do
+                task.spawn(function()
+                    local okW = pcall(function()
+                        local args = deepCopy(sample.args)
+                        local n = args.n or #args
+                        local okS, resOrErr
+                        if isMock and type(mockFn) == "function" then
+                            okS, resOrErr = pcall(mockFn, sample.method, synthState, table.unpack(args, 1, n))
+                        elseif sample.method == "InvokeServer" then
+                            okS, resOrErr = pcall(function() return r.fuzzInst:InvokeServer(table.unpack(args, 1, n)) end)
+                        else
+                            okS, resOrErr = pcall(function() return r.fuzzInst:FireServer(table.unpack(args, 1, n)) end)
+                        end
+                        local respA = FuzzVerify.inspectResponse(okS and resOrErr or nil, nil)
+                        if okS and not respA.logicalReject then okCalls = okCalls + 1
+                        elseif respA.logicalReject then logicalRejects = logicalRejects + 1 end
+                        outcomes[bi] = { index = bi, ok = okS, logicalReject = respA.logicalReject, rejectReason = respA.rejectReason }
+                    end)
+                    if not okW then outcomes[bi] = { index = bi, ok = false, logicalReject = false, rejectReason = "worker_error" } end
+                    doneCount = doneCount + 1
+                end)
+            end
+
+            local wt0 = os.clock()
+            while doneCount < burstCount and (os.clock() - wt0) < 4.0 and not closed and not FuzzPro.emergencyStopFlag do task.wait(0.05) end
+            burstCompletedFully = (doneCount >= burstCount)
+            burstEmergencyStopInterrupted = (FuzzPro.emergencyStopFlag == true) and not burstCompletedFully
+            if not isMock then task.wait(0.8) end
+
+            if isMock then
+                changedKeys = diffSyntheticState(preSnap, synthState)
+                for k, vAfter in pairs(synthState.leaderstats or {}) do
+                    local vBefore = preSnap.leaderstats and preSnap.leaderstats[k]
+                    if type(vBefore) == "number" and type(vAfter) == "number" and vAfter ~= vBefore then
+                        numericDeltas["leaderstats." .. tostring(k)] = vAfter - vBefore
+                    end
                 end
-                local respA = FuzzVerify.inspectResponse(okS and resOrErr or nil, nil)
-                if okS and not respA.logicalReject then okCalls = okCalls + 1
-                elseif respA.logicalReject then logicalRejects = logicalRejects + 1 end
-                outcomes[bi] = { index = bi, ok = okS, logicalReject = respA.logicalReject, rejectReason = respA.rejectReason }
-                doneCount = doneCount + 1
-            end)
-        end
-
-        local wt0 = os.clock()
-        -- (#04/#07 Timeout & Emergency Stop Integrity, additive) also break on
-        -- emergency stop (previously only `closed` was checked), and record WHY
-        -- the wait ended so an incomplete/interrupted burst never gets reported as
-        -- a normal safe/race verdict below.
-        while doneCount < burstCount and (os.clock() - wt0) < 4.0 and not closed and not FuzzPro.emergencyStopFlag do task.wait(0.05) end
-        local burstCompletedFully = (doneCount >= burstCount)
-        local burstEmergencyStopInterrupted = (FuzzPro.emergencyStopFlag == true) and not burstCompletedFully
-        if not isMock then task.wait(0.8) end
-
-        local changedKeys = {}
-        local numericDeltas = {}
-        if isMock then
-            changedKeys = diffSyntheticState(preSnap, synthState)
-            for k, vAfter in pairs(synthState.leaderstats or {}) do
-                local vBefore = preSnap.leaderstats and preSnap.leaderstats[k]
-                if type(vBefore) == "number" and type(vAfter) == "number" and vAfter ~= vBefore then
-                    numericDeltas["leaderstats." .. tostring(k)] = vAfter - vBefore
+            else
+                local postSnap = V7.snapshot()
+                local d = V7.diff(preSnap, postSnap)
+                for k, pair in pairs(d) do
+                    changedKeys[#changedKeys + 1] = tostring(k)
+                    if type(pair[1]) == "number" and type(pair[2]) == "number" then
+                        numericDeltas[tostring(k)] = pair[2] - pair[1]
+                    end
                 end
             end
-        else
-            local postSnap = V7.snapshot()
-            local d = V7.diff(preSnap, postSnap)
-            for k, pair in pairs(d) do
-                changedKeys[#changedKeys + 1] = tostring(k)
-                if type(pair[1]) == "number" and type(pair[2]) == "number" then
-                    numericDeltas[tostring(k)] = pair[2] - pair[1]
-                end
-            end
-        end
+        end)
 
         FuzzPro.activeWorkers = math.max(0, FuzzPro.activeWorkers - 1)
         V.fuzzBusy = false
+        if not okBurstExec then return false, "burst_exec_error:" .. tostring(burstExecErr):sub(1, 100) end
 
         -- (#06 Recovery Verification, additive) burst mode never verified recovery
         -- at all -- N concurrent calls can mutate state N times (e.g. currency
@@ -40414,7 +40609,62 @@ do
             ("pg=%s rb=%s gate=%s reg=%s"):format(tostring(okPg), tostring(ok19), tostring(ok24), tostring(ok25))
     end)
 
-        RUM.Tests.add("v4.11 passive[1/2]: Multi-Header Buffer Decoder, SubCommand & Structural Fingerprint", function()
+        RUM.Tests.add("v4.45 hardened[1/4]: Top-level _H Scope Safety & safeIsFrozen Polyfill", function()
+        local okH = (type(_H) == "table" and type(_H.encodeValue) == "function" and type(_H.buildAnalysis) == "function")
+        local okF = (V7.safeIsFrozen({}) == false and V7.safeIsFrozen(nil) == true)
+        return (okH and okF), ("H=%s frozen=%s"):format(tostring(okH), tostring(okF))
+    end)
+
+    RUM.Tests.add("v4.45 hardened[2/4]: Multi-ASCII Buffer Entropy Decoder & Bounded Token Ring", function()
+        local okBuf = true
+        if type(buffer) == "table" and type(buffer.create) == "function" then
+            local b = buffer.create(24)
+            buffer.writeu8(b, 0, 0x07)
+            buffer.writestring(b, 2, "ShopBuy", 7)
+            buffer.writestring(b, 12, "SwordX", 6)
+            local bi = V7.inspectBufferDeep(b)
+            okBuf = (bi ~= nil and bi.asciiToken == "ShopBuy" and type(bi.asciiTokens) == "table" and bi.asciiTokens[2] == "SwordX" and type(bi.headHex) == "string" and #bi.headHex == 32 and bi.entropyClass ~= nil)
+        end
+        local fakeR = Instance.new("RemoteEvent")
+        fakeR.Name = "V445_TokenBoundTest"
+        for i = 1, 270 do
+            V7.safeOut(fakeR, "RemoteEvent", "FireServer", { [1] = { reqId = "TK_" .. i }, n = 1 }, nil, nil, "test")
+        end
+        local tokCnt = 0
+        for _ in pairs(V7.comm.outByToken or {}) do tokCnt = tokCnt + 1 end
+        pcall(function() fakeR:Destroy() end)
+        return (okBuf and tokCnt <= 256), ("buf=%s tokCnt=%d"):format(tostring(okBuf), tokCnt)
+    end)
+
+    RUM.Tests.add("v4.45 hardened[3/4]: Export subCommandProfiles & Passive Anomaly Detection", function()
+        local fakeR = Instance.new("RemoteEvent")
+        fakeR.Name = "V445_RouterTest"
+        V7.safeOut(fakeR, "RemoteEvent", "FireServer", { [1] = "CraftBlade", [2] = 5 }, nil, nil, "test")
+        local rep = V7.buildCommunication(nil)
+        local foundSub = false
+        for _, item in ipairs(rep.remotes or {}) do
+            if item.path:find("V445_RouterTest", 1, true) and type(item.subCommandProfiles) == "table" and #item.subCommandProfiles >= 1 then
+                foundSub = (item.subCommandProfiles[1].name == "CraftBlade" and item.distinctFingerprints >= 1)
+                break
+            end
+        end
+        pcall(function() fakeR:Destroy() end)
+        local okTel = (type(rep.passiveTelemetry) == "table" and rep.passiveTelemetry.version == "4.12-passive-remote-hardened" and type(rep.passiveTelemetry.passiveAnomalies) == "table")
+        return (foundSub and okTel), ("sub=%s tel=%s"):format(tostring(foundSub), tostring(okTel))
+    end)
+
+    RUM.Tests.add("v4.45 hardened[4/4]: Burst Fuzz Busy-Flag Deadlock Guard on Worker Error", function()
+        local remErr = "__V445_BURST_THROW__"
+        local okB, _, repB = V.runBurstFuzz(remErr, {
+            mockMode = true, burstCount = 2,
+            sample = { args = { n = 0 }, method = "InvokeServer" },
+            mockServer = function() error("simulated_server_crash") end,
+        })
+        local cleanFlag = (V.fuzzBusy == false and FuzzPro.activeWorkers == 0)
+        return (okB and cleanFlag and type(repB) == "table"), ("ok=%s clean=%s"):format(tostring(okB), tostring(cleanFlag))
+    end)
+
+    RUM.Tests.add("v4.11 passive[1/2]: Multi-Header Buffer Decoder, SubCommand & Structural Fingerprint", function()
         local hasBuf = (type(buffer) == "table" and type(buffer.create) == "function")
         local okBuf = true
         if hasBuf then
