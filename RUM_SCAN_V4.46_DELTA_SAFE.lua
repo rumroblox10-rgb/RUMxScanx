@@ -1473,7 +1473,7 @@ local brand=create("Frame",header,{Position=UDim2.fromOffset(16,15),Size=UDim2.f
 corner(brand,9)
 textLabel(brand,"R",UDim2.fromScale(0,0),UDim2.fromScale(1,1),{TextSize=20,Font=Enum.Font.GothamBold,TextXAlignment=Enum.TextXAlignment.Center})
 textLabel(header,"RUM / Gameplay Scanner",UDim2.fromOffset(60,11),UDim2.new(1,-260,0,25),{Font=Enum.Font.GothamBold,TextSize=19})
-textLabel(header,"RUM V4.48 COMPLETE FINAL · Full QA/CAP/GP/FKM12/ZIP · Delta-Safe",UDim2.fromOffset(61,35),UDim2.new(1,-260,0,17),{TextSize=11,TextColor3=PALETTE.muted})
+textLabel(header,"RUM V4.49 DEEP DATA PRO · 7 Wiring Fixes · 20 Deep Functions (3 Cores) · Delta-Safe",UDim2.fromOffset(61,35),UDim2.new(1,-260,0,17),{TextSize=11,TextColor3=PALETTE.muted})
 local closeBtn=button(header,"×",UDim2.new(1,-46,0,16),UDim2.fromOffset(30,30),PALETTE.subpanel)
 closeBtn.TextSize=20
 local scanPanel=create("Frame",main,{Position=UDim2.fromOffset(16,64),Size=UDim2.new(1,-32,0,64),BackgroundColor3=PALETTE.panel,BorderSizePixel=0})
@@ -27480,9 +27480,29 @@ do
         for _, fr in ipairs(v9Sys["6_failureConditionAnalysis"] and v9Sys["6_failureConditionAnalysis"].functions or {}) do
             if fr.remote then failByRemote[fr.remote] = fr end
         end
+        -- V4.49 FIX #3 (Lifecycle Wiring): Hop nhat V9 + ctx.lifecycle.lifecycles (17 ho so actionLifecycle)
         local lcByRemote = {}
         for _, lr in ipairs(v9Sys["1_functionLifecycleIntelligence"] and v9Sys["1_functionLifecycleIntelligence"].functions or {}) do
             if lr.remote then lcByRemote[lr.remote] = lr end
+        end
+        local actionLcList = (type(ctx.lifecycle) == "table" and type(ctx.lifecycle.lifecycles) == "table") and ctx.lifecycle.lifecycles or {}
+        for _, alr in ipairs(actionLcList) do
+            if type(alr) == "table" and alr.remote then
+                local curLc = lcByRemote[alr.remote]
+                local stg = alr.lifecycleCompleteness or alr.state or "OBSERVED"
+                local pct = (stg == "FULL_CHAIN" and 100) or (stg == "STATE_ONLY_NO_SERVER_EVENT" and 75) or (stg == "FAILED_OBSERVED" and 60) or (stg == "NO_OBSERVABLE_STATE_CHANGE" and 40) or 25
+                if not curLc or (pct > (tonumber(curLc.completenessPct) or 0)) then
+                    lcByRemote[alr.remote] = {
+                        remote = alr.remote,
+                        stageClass = stg,
+                        state = alr.state,
+                        completenessPct = pct,
+                        stages = alr.stages,
+                        actionTrigger = alr.action,
+                        source = "actionLifecycle",
+                    }
+                end
+            end
         end
         local reqByRemote = {}
         for _, rq in ipairs(v9Sys["3_requirementIntelligence"] and v9Sys["3_requirementIntelligence"].requirements or {}) do
@@ -27492,9 +27512,49 @@ do
         for _, sc in ipairs(v9Sys["5_successConditionAnalysis"] and v9Sys["5_successConditionAnalysis"].functions or {}) do
             if sc.remote then succByRemote[sc.remote] = sc end
         end
+        -- V4.49 FIX #2 (State Transition Wiring): Doc ca 4_stateTransitions / 4_stateTransitionIntelligence + tong hop tu calls[].stateDiff & ctx.stateChanges (loai nhieu)
         local stateTransByRemote = {}
-        for _, tr in ipairs(v9Sys["4_stateTransitionIntelligence"] and v9Sys["4_stateTransitionIntelligence"].transitions or {}) do
-            if tr.remote then stateTransByRemote[tr.remote] = tr end
+        local v9StSrc = v9Sys["4_stateTransitionIntelligence"] or v9Sys["4_stateTransitions"] or {}
+        for _, tr in ipairs(v9StSrc.transitions or {}) do
+            if type(tr) == "table" and tr.remote then
+                stateTransByRemote[tr.remote] = stateTransByRemote[tr.remote] or { remote = tr.remote, stateTransitions = {} }
+                local dst = stateTransByRemote[tr.remote].stateTransitions
+                if type(tr.stateTransitions) == "table" then
+                    for _, x in ipairs(tr.stateTransitions) do if #dst < 20 then dst[#dst + 1] = x end end
+                else
+                    if #dst < 20 then dst[#dst + 1] = tr end
+                end
+            end
+        end
+        local noisySet = {}
+        for _, nk in ipairs((type(ctx.stateChanges) == "table" and ctx.stateChanges.noisyKeys) or {}) do
+            noisySet[tostring(type(nk) == "table" and nk.key or nk)] = true
+        end
+        local stateNoiseDropped = 0
+        for _, cl in ipairs(calls or {}) do
+            if type(cl) == "table" and cl.remote and type(cl.stateDiff) == "table" then
+                local bucket = stateTransByRemote[cl.remote]
+                if not bucket then bucket = { remote = cl.remote, stateTransitions = {}, _seen = {} }; stateTransByRemote[cl.remote] = bucket end
+                bucket._seen = bucket._seen or {}
+                for sk, pair in pairs(cl.stateDiff) do
+                    local skStr = tostring(sk)
+                    if noisySet[skStr] then
+                        stateNoiseDropped = stateNoiseDropped + 1
+                    elseif type(pair) == "table" and #bucket.stateTransitions < 20 then
+                        local bVal, aVal = pair.before, pair.after
+                        local dir = (type(bVal) == "number" and type(aVal) == "number") and ((aVal > bVal) and "INCREASE" or ((aVal < bVal) and "DECREASE" or "EQUAL")) or "MUTATED"
+                        local sig = skStr .. "|" .. dir
+                        if not bucket._seen[sig] then
+                            bucket._seen[sig] = true
+                            bucket.stateTransitions[#bucket.stateTransitions + 1] = {
+                                key = skStr, from = bVal, to = aVal, direction = dir,
+                                delta = (type(bVal) == "number" and type(aVal) == "number") and (aVal - bVal) or nil,
+                                source = "observed_state_diff",
+                            }
+                        end
+                    end
+                end
+            end
         end
         local v10LiveClsByRemote = {}
         for _, lc10 in ipairs(v10Crit["1_functionRecognitionBenchmark"] and v10Crit["1_functionRecognitionBenchmark"].liveClassifications or {}) do
@@ -27695,15 +27755,21 @@ do
                 elseif #currencyKeys > 0 then txFlow = "UNILATERAL_CURRENCY_DELTA"
                 elseif #itemKeys > 0 then txFlow = "ASSET_OR_LOADOUT_MUTATION" end
 
-                -- Separate mandatory vs optional input parameters (Section 05 Requirement)
+                -- V4.49 FIX #1: Remote_Dossier luu tham so tai `card.parameters.params` (khong phai `.positions`)
+                local rawParamList = (type(card.parameters) == "table" and (card.parameters.params or card.parameters.positions)) or {}
                 local mandatoryArgs, optionalArgs = {}, {}
-                for _, pos in ipairs(card.parameters and card.parameters.positions or {}) do
-                    if pos.role == "constant_observed" or pos.role == "varying_observed" then
-                        mandatoryArgs[#mandatoryArgs + 1] = "arg" .. tostring(pos.position)
-                    end
-                    for _, tf in ipairs(pos.tableFields or {}) do
-                        if tf.optional then optionalArgs[#optionalArgs + 1] = tostring(tf.field)
-                        else mandatoryArgs[#mandatoryArgs + 1] = tostring(tf.field) end
+                for _, pos in ipairs(rawParamList) do
+                    if type(pos) == "table" then
+                        local posName = pos.path or pos.name or ("arg" .. tostring(pos.position or "?"))
+                        if pos.optional or pos.nullable then
+                            optionalArgs[#optionalArgs + 1] = tostring(posName)
+                        elseif pos.role == "constant_observed" or pos.role == "varying_observed" or pos.role ~= nil or pos.types ~= nil then
+                            mandatoryArgs[#mandatoryArgs + 1] = tostring(posName)
+                        end
+                        for _, tf in ipairs(pos.tableFields or {}) do
+                            if tf.optional then optionalArgs[#optionalArgs + 1] = tostring(tf.field)
+                            else mandatoryArgs[#mandatoryArgs + 1] = tostring(tf.field) end
+                        end
                     end
                 end
 
@@ -27768,7 +27834,7 @@ do
                     role = card.role and card.role.role or "unknown",
                     subFunctions = cap(subNames, 16),
                     secondaryMechanics = sec10 or {},
-                    inputSchema = card.parameters and card.parameters.positions or {},
+                    inputSchema = rawParamList,
                     mandatoryInputs = mandatoryArgs,
                     optionalInputs = optionalArgs,
                     dynamicArgs = card.parameters and card.parameters.dynamicPaths or {},
@@ -27816,8 +27882,10 @@ do
                         for _, sk in ipairs(type(card.stateKeysChanged) == "table" and card.stateKeysChanged or {}) do
                             skStrs[#skStrs + 1] = (type(sk) == "table") and tostring(sk.name or sk.key or "?") or tostring(sk)
                         end
-                        local coCats = (type(insights.subMechanics) == "table" and type(insights.subMechanics.remoteToCategories) == "table" and insights.subMechanics.remoteToCategories[rm]) or {}
-                        local reqHyp = (type(insights.subMechanics) == "table" and type(insights.subMechanics.requirednessHypothesis) == "table" and insights.subMechanics.requirednessHypothesis[dom]) or "UNKNOWN"
+                        -- V4.49 FIX #4: Doc dung `insights.subMechanicAnalysis` (truoc day doc nham `insights.subMechanics` nen 0 ho so)
+                        local subMod = (type(insights.subMechanicAnalysis) == "table" and insights.subMechanicAnalysis) or (type(insights.subMechanics) == "table" and insights.subMechanics) or {}
+                        local coCats = (type(subMod.remoteToCategories) == "table" and subMod.remoteToCategories[rm]) or {}
+                        local reqHyp = (type(subMod.requirednessHypothesis) == "table" and subMod.requirednessHypothesis[dom]) or "UNKNOWN"
                         local isPrimary = (#skStrs > 0 or #respList > 0 or (card.calls or 0) >= 3)
                         local hierarchyRole = (card.role and card.role.role == "heartbeat_or_telemetry") and "SYSTEM_SUPPORT" or ((#subNames > 0 or isPrimary) and "PRIMARY_FUNCTION" or "SUB_MECHANIC_CANDIDATE")
                         local preconds = req and req.conditions or (mc and mc.failureConditions or (card.stateConditions or {}))
@@ -27892,9 +27960,13 @@ do
                                 failureBranchTested = (fl ~= nil and (fl.failureCount or 0) > 0),
                                 failureNotices = (mc and type(mc.failureNotices) == "table" and #mc.failureNotices > 0) and mc.failureNotices or "UNKNOWN",
                             },
+                            -- V4.49 FIX #7 (CORE 03 #17): KHONG danh dau serverAuthoritativeSignal=true khi chi co thay doi state phia client va chua co quy tac server chinh thuc!
                             completionCriteria = {
                                 criteria = compCrit,
-                                serverAuthoritativeSignal = (offOut11 ~= nil or #skStrs > 0 or #respList > 0),
+                                officialServerRuleVerified = (hasOfficialRule or offOut11 ~= nil),
+                                clientObservedEffectOnly = (#skStrs > 0 or #respList > 0),
+                                serverAuthoritativeSignal = (hasOfficialRule or offOut11 ~= nil),
+                                evidenceDistinction = (hasOfficialRule or offOut11 ~= nil) and "VERIFIED_OFFICIAL_SERVER_RULE" or ((#skStrs > 0 or #respList > 0) and "CLIENT_CORRELATION_ONLY_UNVERIFIED_SERVER" or "UNKNOWN"),
                             },
                             missingKnowledge = (#missing > 0) and missing or {},
                             verificationStatus = {
@@ -27922,7 +27994,7 @@ do
                     officialSpecBound = (rule ~= nil or offRule11 ~= nil),
                     officialRuleId = (rule and rule.id) or (offRule11 and offRule11.id) or nil,
                     verificationVerdict = v9v and v9v.verdict or (rule and rule.verdict or "UNVERIFIED"),
-                    authority = (offOut11 ~= nil or #(card.stateKeysChanged or {}) > 0 or #respList > 0) and "SERVER_AUTHORITATIVE_OBSERVED" or "UNCONFIRMED_OR_CLIENT_ONLY",
+                    authority = (rule ~= nil or offRule11 ~= nil or offOut11 ~= nil) and "SERVER_AUTHORITATIVE_VERIFIED" or ((#(card.stateKeysChanged or {}) > 0 or #respList > 0) and "CLIENT_OBSERVED_UNVERIFIED_SERVER" or "UNKNOWN"),
                     readiness = readiness,
                     readinessScore = score,
                     missingData = missing,
@@ -28551,6 +28623,238 @@ do
             ["15_gameplaySpecificationExport"] = { upgradedIn = "Unified_Deep_Core_Pro.gameplaySpecification", exportedFunctions = #specFunctions },
         }
 
+        -- =====================================================================
+        -- V4.49: 20 CHUC NANG CHUYEN SAU (3 CORE) + FIX #5 (Explorer UI/Minigame) & FIX #6 (Inventory/Equipment)
+        -- =====================================================================
+        local gpSnap = (type(snap) == "table" and type(snap.analysis) == "table" and type(snap.analysis.gameplay) == "table") and snap.analysis.gameplay or {}
+        local guiScreens = (type(gpSnap.gui) == "table" and type(gpSnap.gui.screenGuis) == "table") and gpSnap.gui.screenGuis or {}
+        local guiButtons = (type(gpSnap.gui) == "table" and type(gpSnap.gui.buttons) == "table") and gpSnap.gui.buttons or {}
+        local toolsList = (type(gpSnap.interaction) == "table" and type(gpSnap.interaction.tools) == "table") and gpSnap.interaction.tools or {}
+        local promptsList = (type(gpSnap.interaction) == "table" and type(gpSnap.interaction.prompts) == "table") and gpSnap.interaction.prompts or {}
+
+        local uiSystemsByCat = { minigame = {}, shop = {}, inventory = {}, equipment = {}, quest = {}, progression = {}, settings = {}, other = {} }
+        local UI_CAT_KW = {
+            minigame = {"minigame","obby","race","arena","match","round","wave","timer","countdown","score","combo","spin","wheel","fishing","catch","reel","dig","mine"},
+            shop = {"shop","store","buy","sell","merchant","market","crate","egg","gacha","summon","pass","gamepass"},
+            inventory = {"inventory","backpack","bag","storage","stash","vault","item","hotbar"},
+            equipment = {"equip","loadout","armor","weapon","gear","pet","accessory","skin"},
+            quest = {"quest","mission","daily","reward","claim","task","achievement","battlepass"},
+            progression = {"upgrade","rebirth","prestige","level","skill","talent","rank","evolve","craft","forge"},
+            settings = {"setting","option","mute","music","sound","code","redeem","credit"},
+        }
+        local function classifyUiName(txt)
+            local l = tostring(txt or ""):lower()
+            for cat, kws in pairs(UI_CAT_KW) do
+                for _, w in ipairs(kws) do if l:find(w, 1, true) then return cat end end
+            end
+            return "other"
+        end
+        for _, sg in ipairs(guiScreens) do
+            if type(sg) == "table" and sg.path then
+                local cat = classifyUiName(sg.path)
+                if #uiSystemsByCat[cat] < 30 then
+                    uiSystemsByCat[cat][#uiSystemsByCat[cat] + 1] = { kind = "ScreenGui", path = sg.path, buttons = sg.buttons or 0, objects = sg.objects or 0 }
+                end
+            end
+        end
+        for _, bt in ipairs(guiButtons) do
+            if type(bt) == "table" and (bt.path or bt.text) then
+                local cat = classifyUiName(tostring(bt.path or "") .. " " .. tostring(bt.text or ""))
+                if cat ~= "other" and #uiSystemsByCat[cat] < 40 then
+                    uiSystemsByCat[cat][#uiSystemsByCat[cat] + 1] = { kind = "Button", path = bt.path, text = bt.text }
+                end
+            end
+        end
+
+        local invItems, equipItems = {}, {}
+        local invSeen = {}
+        for _, tl in ipairs(toolsList) do
+            if type(tl) == "table" and tl.path and not invSeen[tl.path] then
+                invSeen[tl.path] = true
+                invItems[#invItems + 1] = { name = lastSeg(tl.path), path = tl.path, source = "Explorer.Tools", toolTip = tl.toolTip }
+            end
+        end
+        for _, it9 in ipairs(v9Sys["7_itemSystem"] and v9Sys["7_itemSystem"].items or {}) do
+            local nm = type(it9) == "table" and tostring(it9.name or it9.key or it9.path or "?") or tostring(it9)
+            if not invSeen[nm] and #invItems < 80 then invSeen[nm] = true; invItems[#invItems + 1] = { name = nm, source = "V9.itemSystem" } end
+        end
+        for _, eq9 in ipairs(v9Sys["9_equipmentSystem"] and v9Sys["9_equipmentSystem"].equipment or {}) do
+            local nm = type(eq9) == "table" and tostring(eq9.name or eq9.key or eq9.path or "?") or tostring(eq9)
+            if #equipItems < 80 then equipItems[#equipItems + 1] = { name = nm, source = "V9.equipmentSystem" } end
+        end
+        for _, ct in ipairs(dedupedContracts) do
+            for _, ik in ipairs(ct.itemAndEquipmentKeys or {}) do
+                local nm = tostring(ik)
+                if not invSeen[nm] and #invItems < 80 then invSeen[nm] = true; invItems[#invItems + 1] = { name = nm, source = "RemoteStateKey", remote = ct.remote } end
+            end
+        end
+
+        local withInputSchema, withStateTrans, withLifecycle, withSubMech, withOfficialSpec = 0, 0, 0, 0, 0
+        local mappingGaps = {}
+        for _, ct in ipairs(dedupedContracts) do
+            if type(ct.inputSchema) == "table" and #ct.inputSchema > 0 then withInputSchema = withInputSchema + 1 end
+            if ct.stateEvidence and type(ct.stateEvidence.transitions) == "table" and #ct.stateEvidence.transitions > 0 then withStateTrans = withStateTrans + 1 end
+            if ct.knowledgeModel and ct.knowledgeModel.lifecycle and ct.knowledgeModel.lifecycle.stageClass ~= "UNKNOWN" then withLifecycle = withLifecycle + 1 end
+            if ct.knowledgeModel and ct.knowledgeModel.functionHierarchy and ct.knowledgeModel.functionHierarchy.coOccurringSystems ~= "UNKNOWN" then withSubMech = withSubMech + 1 end
+            if ct.officialSpecBound then withOfficialSpec = withOfficialSpec + 1 end
+        end
+        local dossierCardsWithParams = 0
+        for _, dc in ipairs(cards) do
+            if type(dc.parameters) == "table" and #(dc.parameters.params or dc.parameters.positions or {}) > 0 then dossierCardsWithParams = dossierCardsWithParams + 1 end
+        end
+        if dossierCardsWithParams > 0 and withInputSchema == 0 then
+            mappingGaps[#mappingGaps + 1] = "INPUT_SCHEMA_DROPPED_IN_MAPPING"
+        end
+        if #actionLcList > 0 and withLifecycle == 0 then
+            mappingGaps[#mappingGaps + 1] = "LIFECYCLE_NOT_LINKED_TO_CONTRACTS"
+        end
+
+        local completenessGateBlocked = 0
+        for _, ct in ipairs(dedupedContracts) do
+            local km = ct.knowledgeModel
+            if type(km) == "table" then
+                local coreMissing = {}
+                if type(ct.inputSchema) ~= "table" or #ct.inputSchema == 0 then coreMissing[#coreMissing + 1] = "missing_input_schema" end
+                if km.stateModel.observedStateKeys == "UNKNOWN" and not km.resultEvidence.invokeReturnObserved then coreMissing[#coreMissing + 1] = "missing_result_or_state_proof" end
+                if km.businessRules.verifiedRules == "UNKNOWN" then coreMissing[#coreMissing + 1] = "missing_official_business_rule" end
+                km.completenessGate = {
+                    readyForProduction = (#coreMissing == 0),
+                    blockedReasons = coreMissing,
+                    status = (#coreMissing == 0) and "READY_VERIFIED" or "BLOCKED_INCOMPLETE_CORE_KNOWLEDGE",
+                }
+                if #coreMissing > 0 then completenessGateBlocked = completenessGateBlocked + 1 end
+            end
+        end
+
+        local subModRef = (type(insights.subMechanicAnalysis) == "table" and insights.subMechanicAnalysis) or {}
+        local subMechDetectedCount = tonumber(subModRef.subMechanicsDetected) or RUM.Util.count(subModRef.categories or {})
+        local minigameCombinedCount = #(uiSystemsByCat.minigame or {}) + ((type(insights.minigameIntelligence) == "table" and #(insights.minigameIntelligence.candidateKeys or {})) or 0)
+
+        local twentyDeepFunctionsV449 = {
+            schema = "RUM_V449_20_DEEP_FUNCTIONS_3_CORES_V1",
+            CORE_01_deepDataIntelligence = {
+                ["01_dataMappingIntegrity"] = {
+                    status = (#mappingGaps == 0) and "INTACT" or "MAPPING_GAP_DETECTED",
+                    dossierCardsWithParams = dossierCardsWithParams,
+                    contractsWithInputSchema = withInputSchema,
+                    contractsWithStateTransitions = withStateTrans,
+                    contractsWithLifecycle = withLifecycle,
+                    contractsWithSubMechanics = withSubMech,
+                    gaps = mappingGaps,
+                },
+                ["02_semanticDataModel"] = {
+                    status = "ACTIVE",
+                    uiElementsClassified = #guiScreens + #guiButtons,
+                    economyAxes = ecoCategoryBreakdown,
+                    inventoryItemsCount = #invItems,
+                    equipmentItemsCount = #equipItems,
+                },
+                ["03_evidenceDeduplication"] = {
+                    status = "ACTIVE",
+                    dedupedContractsCount = #dedupedContracts,
+                    duplicateContractsRemoved = dedupDroppedCount,
+                    independentSourcesCount = ctx.independentSourceCount or 0,
+                    rule = "Khong coi nhieu bao cao sao chep cung 1 nguon la nhieu bang chung doc lap.",
+                },
+                ["04_stateNoiseAnalysis"] = {
+                    status = "ACTIVE",
+                    noisyKeysExcludedCount = RUM.Util.count(noisySet),
+                    noisyStateDiffsFiltered = stateNoiseDropped,
+                },
+                ["05_crossSessionKnowledge"] = {
+                    status = (type(ctx.regressionDiff) == "table" and ctx.regressionDiff.status) or "FIRST_SESSION",
+                    masterDbRemotesTracked = RUM.Util.count(mdb.remotes),
+                },
+            },
+            CORE_02_deepGameplayIntelligence = {
+                ["06_functionPurposeIntelligence"] = {
+                    status = (#dedupedContracts > 0) and "ACTIVE" or "NO_FUNCTIONS",
+                    functionsWithPurpose = (function() local n=0; for _,c in ipairs(dedupedContracts) do if c.knowledgeModel and c.knowledgeModel.functionIdentity.purpose ~= "UNKNOWN" then n=n+1 end end; return n end)(),
+                    functionsTotal = #dedupedContracts,
+                },
+                ["07_functionHierarchyPro"] = {
+                    status = "ACTIVE",
+                    hierarchySummary = hierarchySummary,
+                    subMechanicsDetected = subMechDetectedCount,
+                },
+                ["08_deepUiIntelligence"] = {
+                    status = (#guiScreens + #guiButtons > 0) and "ACTIVE" or "NO_UI_DATA",
+                    screenGuisScanned = #guiScreens,
+                    buttonsScanned = #guiButtons,
+                    promptsScanned = #promptsList,
+                    systemsByCategory = uiSystemsByCat,
+                },
+                ["09_minigameIntelligencePro"] = {
+                    status = (minigameCombinedCount > 0) and "OBSERVED_UI_OR_STATE_SIGNALS" or "NO_MINIGAME_SIGNALS",
+                    uiMinigameElements = cap(uiSystemsByCat.minigame, 20),
+                    stateMinigameCandidates = (type(insights.minigameIntelligence) == "table" and cap(insights.minigameIntelligence.candidateKeys or {}, 20)) or {},
+                    officialSpecVerified = false,
+                },
+                ["10_stateMachineIntelligence"] = {
+                    status = (withStateTrans > 0) and "ACTIVE" or "NO_TRANSITIONS",
+                    functionsWithTransitions = withStateTrans,
+                    v7UniqueStates = (type(v7Deep.engines) == "table" and v7Deep.engines["4_stateMachineAnalyzer"] and v7Deep.engines["4_stateMachineAnalyzer"].uniqueStates) or 0,
+                },
+                ["11_lifecycleIntelligencePro"] = {
+                    status = (withLifecycle > 0) and "LINKED" or "NO_LIFECYCLE_LINKED",
+                    actionLifecycleRecords = #actionLcList,
+                    functionsWithLifecycle = withLifecycle,
+                },
+                ["12_dependencyIntelligence"] = {
+                    status = "ACTIVE",
+                    dependencyEdges = (type(ctx.deps) == "table" and ctx.deps.edgeTotal) or 0,
+                    knowledgeGraphEdges = ctx.kgEdges or 0,
+                },
+                ["13_inventoryIntelligencePro"] = {
+                    status = (#invItems + #equipItems > 0) and "ACTIVE" or "NO_INVENTORY_SIGNALS",
+                    itemsCount = #invItems,
+                    equipmentCount = #equipItems,
+                    itemsSample = cap(invItems, 30),
+                    equipmentSample = cap(equipItems, 30),
+                    inventoryUiCount = #(uiSystemsByCat.inventory or {}) + #(uiSystemsByCat.equipment or {}),
+                },
+                ["14_economyIntelligencePro"] = {
+                    status = "ACTIVE",
+                    axes = ecoCategoryBreakdown,
+                },
+                ["15_progressionIntelligencePro"] = {
+                    status = "ACTIVE",
+                    progressionSignals = ecoCategoryBreakdown.xp,
+                    progressionEdges = ctx.progEdges or 0,
+                },
+            },
+            CORE_03_deepVerification = {
+                ["16_businessRuleVerification"] = {
+                    status = (withOfficialSpec > 0) and "OFFICIAL_RULES_BOUND" or "UNVERIFIED_NO_OFFICIAL_SPEC",
+                    specBoundFunctions = withOfficialSpec,
+                    totalFunctions = #dedupedContracts,
+                },
+                ["17_independentEvidenceVerification"] = {
+                    status = "ACTIVE",
+                    officialServerVerifiedCount = withOfficialSpec,
+                    clientCorrelationOnlyCount = #dedupedContracts - withOfficialSpec,
+                    policy = "Phan biet ro tuong quan client vs quy tac server chinh thuc; khong bao gio gan serverAuthoritativeSignal=true khi khong co quy tac chinh thuc.",
+                },
+                ["18_qaEvidenceIntegration"] = {
+                    status = "ACTIVE",
+                    liveFuzzRunsMerged = RUM.Util.count(mdb.fuzzObservations),
+                    mockFuzzRunsIsolated = RUM.Util.count(mdb.fuzzMockObservations),
+                },
+                ["19_functionCompletenessGate"] = {
+                    status = (completenessGateBlocked == 0 and #dedupedContracts > 0) and "ALL_READY" or "BLOCKED_MISSING_CORE_KNOWLEDGE",
+                    readyCount = #dedupedContracts - completenessGateBlocked,
+                    blockedCount = completenessGateBlocked,
+                },
+                ["20_zipGameplayBenchmark"] = {
+                    status = (#mappingGaps == 0 and #dedupedContracts > 0) and "READY_FOR_ZIP_BENCHMARK" or "NEEDS_DATA_OR_SPEC",
+                    functionsCataloged = #dedupedContracts,
+                    inputSchemaCoveragePct = (#dedupedContracts > 0) and r2((withInputSchema / #dedupedContracts) * 100) or 0,
+                    lifecycleCoveragePct = (#dedupedContracts > 0) and r2((withLifecycle / #dedupedContracts) * 100) or 0,
+                    stateTransitionCoveragePct = (#dedupedContracts > 0) and r2((withStateTrans / #dedupedContracts) * 100) or 0,
+                },
+            },
+        }
+
         return {
             schema = "RUM_V11_ADVANCED_FUNCTION_INTELLIGENCE_V4",
             coreId = "03_deepFunctionIntelligence",
@@ -28589,6 +28893,7 @@ do
             crossReportContradictions = crossContradictions,
             unverifiedAndUnknownLedger = cap(unknownLedger, 200),
             fifteenSystemsUpgradedIndex = fifteenSystemsUpgradedIndex,
+            twentyDeepFunctionsV449 = twentyDeepFunctionsV449,
         }
     end
 
@@ -28789,6 +29094,7 @@ do
             crossReportContradictions=advFuncIntel.crossReportContradictions,
             unverifiedAndUnknownLedger=advFuncIntel.unverifiedAndUnknownLedger,
             fifteenSystemsUpgradedIndex=advFuncIntel.fifteenSystemsUpgradedIndex,
+            twentyDeepFunctionsV449=advFuncIntel.twentyDeepFunctionsV449,
             sixAxisVerification=ctx.sixAxis,
             qualityGate=ctx.qualityGate,
             exportIntegrity=ctx.exportIntegrity,
@@ -28833,6 +29139,7 @@ do
             handoff.masterDbSync = proDoc.masterDbSync
             handoff.qaProSuiteV115 = proDoc.qaProSuiteV115 and proDoc.qaProSuiteV115.report or nil
             handoff.fifteenSystemsUpgradedIndex = proDoc.fifteenSystemsUpgradedIndex
+            handoff.twentyDeepFunctionsV449 = proDoc.twentyDeepFunctionsV449
             local kCat = type(proDoc.unifiedFunctionKnowledgeCatalog) == "table" and proDoc.unifiedFunctionKnowledgeCatalog or {}
             local compactKnowledge = {}
             for i = 1, math.min(40, #kCat) do
@@ -41026,7 +41333,72 @@ do
             ("pg=%s rb=%s gate=%s reg=%s"):format(tostring(okPg), tostring(ok19), tostring(ok24), tostring(ok25))
     end)
 
-        RUM.Tests.add("v4.48 closure[1/4]: QA-03 strictCounts/qualityGate (downgrades vacuous PASS & heuristic-only FAIL)", function()
+        RUM.Tests.add("v4.49 wiring[1/3]: FIX InputSchema(.params), StateTransitions(stateDiff), Lifecycle(actionLifecycle), SubMech(.subMechanicAnalysis)", function()
+        local pro = IN.buildUnifiedCorePro({
+            session = "S_449_W", files = {}, callsTotal = 2,
+            calls = {
+                { remote = "RS.Buy", observed = true, outcome = "state_changed", stateDiff = { ["leaderstats.Coins"] = { before = 100, after = 50 } } },
+            },
+            dossier = {
+                cards = {
+                    {
+                        remote = "RS.Buy", remoteId = "R1", calls = 2, measured = 2, successRate = 1,
+                        parameters = { params = { { position = 1, types = { { type = "string", count = 2 } }, optional = false } } },
+                        stateKeysChanged = { { name = "leaderstats.Coins", count = 2 } },
+                    },
+                },
+            },
+            lifecycle = { lifecycles = { { remote = "RS.Buy", state = "completed", lifecycleCompleteness = "FULL_CHAIN", action = "buttonActivated" } } },
+            insights = { subMechanicAnalysis = { subMechanicsDetected = 2, remoteToCategories = { ["RS.Buy"] = { "shop", "economy" } } } },
+            semantic = { remotes = {} },
+        })
+        local ct = pro.functionContracts and pro.functionContracts[1]
+        local km = ct and ct.knowledgeModel
+        local okIn = (ct and type(ct.inputSchema) == "table" and #ct.inputSchema == 1)
+        local okTr = (ct and ct.stateEvidence and #(ct.stateEvidence.transitions or {}) >= 1)
+        local okLc = (km and km.lifecycle and km.lifecycle.stageClass == "FULL_CHAIN")
+        local okSub = (km and km.functionHierarchy and type(km.functionHierarchy.coOccurringSystems) == "table" and #km.functionHierarchy.coOccurringSystems == 2)
+        local okAuth = (km and km.completionCriteria and km.completionCriteria.serverAuthoritativeSignal == false and km.completionCriteria.clientObservedEffectOnly == true)
+        return (okIn and okTr and okLc and okSub and okAuth), ("in=%s tr=%s lc=%s sub=%s auth=%s"):format(tostring(okIn), tostring(okTr), tostring(okLc), tostring(okSub), tostring(okAuth))
+    end)
+
+    RUM.Tests.add("v4.49 wiring[2/3]: FIX Explorer UI -> Minigame Pro & Tools -> Inventory Pro + 20 Deep Functions (3 Cores)", function()
+        local pro = IN.buildUnifiedCorePro({
+            session = "S_449_UI", files = {}, callsTotal = 1,
+            calls = { { remote = "RS.Spin", observed = true, outcome = "state_changed" } },
+            snap = {
+                analysis = {
+                    gameplay = {
+                        gui = { screenGuis = { { path = "PlayerGui.MinigameWheelGui", buttons = 3, objects = 12 } }, buttons = { { path = "PlayerGui.MinigameWheelGui.SpinBtn", text = "Spin" } } },
+                        interaction = { tools = { { path = "Backpack.IronSword", toolTip = "Sword" } }, prompts = {} },
+                    },
+                },
+            },
+            dossier = { cards = { { remote = "RS.Spin", remoteId = "R1", calls = 1, measured = 1, successRate = 1, stateKeysChanged = {} } } },
+            semantic = { remotes = {} },
+        })
+        local f20 = pro.twentyDeepFunctionsV449
+        local okMini = (f20 and f20.CORE_02_deepGameplayIntelligence["09_minigameIntelligencePro"].status == "OBSERVED_UI_OR_STATE_SIGNALS")
+        local okInv = (f20 and f20.CORE_02_deepGameplayIntelligence["13_inventoryIntelligencePro"].itemsCount >= 1)
+        local okGate = (f20 and f20.CORE_03_deepVerification["19_functionCompletenessGate"].blockedCount >= 1)
+        return (okMini and okInv and okGate), ("mini=%s inv=%s gate=%s"):format(tostring(okMini), tostring(okInv), tostring(okGate))
+    end)
+
+    RUM.Tests.add("v4.49 wiring[3/3]: DataMappingIntegrity (#01) & ZIP Gameplay Benchmark (#20)", function()
+        local pro = IN.buildUnifiedCorePro({
+            session = "S_449_BM", files = {}, callsTotal = 1,
+            calls = { { remote = "RS.Craft", observed = true, outcome = "state_changed", stateDiff = { ["leaderstats.Wood"] = { before = 10, after = 5 } } } },
+            dossier = { cards = { { remote = "RS.Craft", remoteId = "R1", calls = 1, measured = 1, successRate = 1, parameters = { params = { { position = 1, optional = false } } }, stateKeysChanged = { { name = "leaderstats.Wood", count = 1 } } } } },
+            lifecycle = { lifecycles = { { remote = "RS.Craft", state = "completed", lifecycleCompleteness = "STATE_ONLY_NO_SERVER_EVENT" } } },
+            semantic = { remotes = {} },
+        })
+        local c1 = pro.twentyDeepFunctionsV449.CORE_01_deepDataIntelligence["01_dataMappingIntegrity"]
+        local c20 = pro.twentyDeepFunctionsV449.CORE_03_deepVerification["20_zipGameplayBenchmark"]
+        return (c1.status == "INTACT" and c20.inputSchemaCoveragePct == 100 and c20.lifecycleCoveragePct == 100 and c20.stateTransitionCoveragePct == 100),
+            ("st=%s in=%s lc=%s tr=%s"):format(tostring(c1.status), tostring(c20.inputSchemaCoveragePct), tostring(c20.lifecycleCoveragePct), tostring(c20.stateTransitionCoveragePct))
+    end)
+
+    RUM.Tests.add("v4.48 closure[1/4]: QA-03 strictCounts/qualityGate (downgrades vacuous PASS & heuristic-only FAIL)", function()
         local fakeResFail = { { caseId = "C1", verdict = "FAIL", strictVerdict = "INCONCLUSIVE_UNCONTRACTED", weakEvidenceFail = true, sent = true } }
         local cntF, _ = FuzzEvidence.buildReport(fakeResFail, { rawPlanned = 1, uniqueQueued = 1, duplicatesRemoved = 0, skippedByCap = 0 }, true, "NONE", nil, { verified = true, clientClean = true }, { consistent = true }, {})
         local gF = FuzzVerify.qualityGate(cntF, { verified = true, clientClean = true }, { corruptFree = true, cancellationClean = true, envConsistent = true }, nil, { complete = true }, { reconciled = true })
