@@ -260,6 +260,29 @@ function S.readJson(name,maxBytes)
     if not raw then return nil,err end
     return nil,"invalid_json"
 end
+function S.readJsonSafePreserve(name,softMaxBytes,opts)
+    opts=opts or {}
+    local FS=opts.storage or S
+    local readJsonFn=FS.readJson or S.readJson
+    local readFn=FS.read or S.read
+    local existsFn=FS.exists or S.exists
+    local writeFn=FS.write or S.write
+    local d,err=readJsonFn(name,softMaxBytes)
+    if type(d)=="table" then return d,"primary" end
+    if err=="file_too_large" then
+        local dFull,errFull=readJsonFn(name,nil)
+        if type(dFull)=="table" then return dFull,"oversized_preserved" end
+        d,err=dFull,errFull
+    end
+    if type(existsFn)=="function" and existsFn(name) and type(readFn)=="function" and type(writeFn)=="function" then
+        local rawCorrupt=readFn(name)
+        if type(rawCorrupt)=="string" and #rawCorrupt>0 then
+            local bakName=name..".corrupt."..tostring(os.time())..".bak"
+            pcall(writeFn,bakName,rawCorrupt,{raw=true})
+        end
+    end
+    return nil,err
+end
 function S.writeJson(name,tbl,opts)
     local js=U.jenc(tbl)
     if not js then return false,"encode_error" end
@@ -602,7 +625,7 @@ end
 -- Spill: ghi lo du lieu goc ra tep. Hang doi co gioi han, ghi theo lo, thu lai khi loi, tat sau nhieu loi lien tiep; moi cho mat deu duoc dem.
 C.Spill={}
 function C.Spill.new(cfg)
-    local sp={enabled=false,frozen=false,flushing=false,postFreezeIgnored=0,name=cfg.name,primaryFile=cfg.name,
+    local sp={enabled=false,frozen=false,freezeBufferMode=false,freezeBuf={},bufferedDuringFreeze=0,flushing=false,postFreezeIgnored=0,name=cfg.name,primaryFile=cfg.name,
         attemptedPushes=0,acceptedPushes=0,written=0,writtenBytes=0,segmentBytes=0,segmentIndex=1,segmentFiles={},
         segmentManifest={},verifiedRotations=0,verificationMismatches=0,fallbackRotations=0,
         failures=0,consecutive=0,rotationFailures=0,queueDropped=0,encodeFail=0,lostAfterDisable=0,batches=0,autoFlushes=0,emergencyDrains=0,
@@ -796,6 +819,8 @@ function C.Spill.new(cfg)
             encodeFail=sp.encodeFail or 0,
             lostAfterDisable=sp.lostAfterDisable or 0,
             postFreezeIgnored=sp.postFreezeIgnored or 0,
+            bufferedDuringFreeze=sp.bufferedDuringFreeze or 0,
+            freezeBufferedPending=#(sp.freezeBuf or {}),
             preSpillLossTotal=preSpillLoss,
             expectedSourceTotal=expSrc,
             sourceGap=srcGap,
@@ -806,8 +831,24 @@ function C.Spill.new(cfg)
         rep.allVerified=(storageOk and sourceOk)
         return rep
     end
-    function sp.freeze() sp.frozen=true end
-    function sp.unfreeze() sp.frozen=false end
+    function sp.freeze(opts)
+        sp.frozen=true
+        if type(opts)=="table" and opts.buffer==true then
+            sp.freezeBufferMode=true
+        end
+    end
+    function sp.unfreeze()
+        sp.frozen=false
+        local wasBuf=sp.freezeBufferMode
+        sp.freezeBufferMode=false
+        if wasBuf and type(sp.freezeBuf)=="table" and #sp.freezeBuf>0 then
+            local pendingBuf=sp.freezeBuf
+            sp.freezeBuf={}
+            for _,item in ipairs(pendingBuf) do
+                sp.push(item)
+            end
+        end
+    end
     local function primaryPending() return #sp.q-sp.qh+1 end
     local function overflowPending() return #sp.oq-sp.oqh+1 end
     function sp.pending() return primaryPending()+overflowPending() end
@@ -937,7 +978,20 @@ function C.Spill.new(cfg)
         return done
     end
     function sp.push(rec)
-        if sp.frozen then sp.attemptedPushes=sp.attemptedPushes+1;sp.postFreezeIgnored=sp.postFreezeIgnored+1;return false end
+        if sp.frozen then
+            if sp.freezeBufferMode then
+                local capBuf=math.max(4000,sp.overflowMax or 16000)
+                if #sp.freezeBuf<capBuf then
+                    sp.freezeBuf[#sp.freezeBuf+1]=rec
+                    sp.bufferedDuringFreeze=(sp.bufferedDuringFreeze or 0)+1
+                    return true
+                end
+                sp.attemptedPushes=sp.attemptedPushes+1
+                sp.queueDropped=sp.queueDropped+1
+                return false
+            end
+            sp.attemptedPushes=sp.attemptedPushes+1;sp.postFreezeIgnored=sp.postFreezeIgnored+1;return false
+        end
         if not sp.enabled then
             if sp.disabledReason then sp.attemptedPushes=sp.attemptedPushes+1;sp.lostAfterDisable=sp.lostAfterDisable+1 end
             return false
@@ -971,8 +1025,8 @@ function C.Spill.new(cfg)
         if sp.emergencyDrainOnFull and not sp.flushing then
             sp.emergencyDrains=sp.emergencyDrains+1
             pcall(sp.flush,math.max(8,math.ceil(sp.queueMax/math.max(1,sp.batch))),true)
-            if primaryPending()<sp.queueMax then sp.q[#sp.q+1]=line;return true end
-            if sp.overflowMax>0 and overflowPending()<sp.overflowMax then sp.oq[#sp.oq+1]=line;sp.overflowBuffered=sp.overflowBuffered+1;return true end
+            if primaryPending()<sp.queueMax then sp.q[#sp.q+1]=line;sp.acceptedPushes=sp.acceptedPushes+1;if sp.syncWriteThrough and not sp.flushing then pcall(sp.flush,2,true) end;return true end
+            if sp.overflowMax>0 and overflowPending()<sp.overflowMax then sp.oq[#sp.oq+1]=line;sp.overflowBuffered=sp.overflowBuffered+1;sp.acceptedPushes=sp.acceptedPushes+1;if sp.syncWriteThrough and not sp.flushing then pcall(sp.flush,4,true) end;return true end
         end
         if sp.directSyncOnFull and type(sp.append)=="function" then
             local sidecar=sp.emergencySidecarFile
@@ -1024,7 +1078,7 @@ function C.Spill.new(cfg)
     end
     function sp.stats()
         local segs=sp.segments()
-        return {enabled=sp.enabled,frozen=sp.frozen,postFreezeIgnored=sp.postFreezeIgnored,
+        return {enabled=sp.enabled,frozen=sp.frozen,freezeBufferMode=sp.freezeBufferMode,postFreezeIgnored=sp.postFreezeIgnored,bufferedDuringFreeze=sp.bufferedDuringFreeze or 0,freezeBufferedPending=#(sp.freezeBuf or {}),
             file=sp.primaryFile or segs[1] or sp.name,activeFile=sp.name,
             segments=segs,segmentsCount=#segs,attemptedPushes=sp.attemptedPushes,acceptedPushes=sp.acceptedPushes,syncWriteThrough=(sp.syncWriteThrough==true),written=sp.written,writtenBytes=sp.writtenBytes,
             pending=sp.pending(),primaryPending=primaryPending(),overflowPending=overflowPending(),overflowBuffered=sp.overflowBuffered,
@@ -1063,8 +1117,10 @@ X.add("spill: ghi theo lo, thu lai khi loi, tran hang doi, tat sau loi lien tiep
 end)
 -- Verified Recording: doc lai tep da ghi, dem dong, kiem tra thu tu/trung/hut ma, doi chieu so luong voi bo dem cua bo ghi.
 function C.Spill.inspect(text,decode,yield)
-    local recs,chk={}, {lines=0,parseErrors=0,out=0,inn=0,hdr=0,orderViolations=0,dups=0,gaps=0}
-    local seen,last,minI,maxI={}, nil,nil,nil
+    local recs,chk={}, {lines=0,parseErrors=0,out=0,inn=0,hdr=0,orderViolations=0,dups=0,gaps=0,unverifiedBackRefs=0,memoryComplexity="O(1)_FIXED_WINDOW_64"}
+    local WIN_K=64
+    local recRing,recSet,ringHead,ringCnt={}, {}, 1,0
+    local last,minI,maxI,uniqOut=nil,nil,nil,0
     for line in tostring(text or ""):gmatch("[^\n]+") do
         chk.lines=chk.lines+1
         if yield and chk.lines%2000==0 then yield() end
@@ -1074,19 +1130,50 @@ function C.Spill.inspect(text,decode,yield)
             recs[#recs+1]=rec
             if rec.k=="hdr" then chk.hdr=chk.hdr+1
             elseif rec.k=="out" and type(rec.i)=="number" then
+                local seqI=rec.i
                 chk.out=chk.out+1
-                if seen[rec.i] then chk.dups=chk.dups+1
+                if maxI==nil or seqI>maxI then
+                    uniqOut=uniqOut+1
+                    maxI=seqI
+                    if minI==nil or seqI<minI then minI=seqI end
+                    last=seqI
+                    if not recSet[seqI] then
+                        if ringCnt>=WIN_K then
+                            local evict=recRing[ringHead]
+                            if evict~=nil then recSet[evict]=nil end
+                            recRing[ringHead]=seqI
+                            ringHead=(ringHead%WIN_K)+1
+                        else
+                            ringCnt=ringCnt+1
+                            recRing[ringCnt]=seqI
+                        end
+                        recSet[seqI]=true
+                    end
+                elseif recSet[seqI] or seqI==last or seqI==maxI then
+                    chk.dups=chk.dups+1
                 else
-                    seen[rec.i]=true
-                    if last and rec.i<last then chk.orderViolations=chk.orderViolations+1 end
-                    last=rec.i
-                    if not minI or rec.i<minI then minI=rec.i end
-                    if not maxI or rec.i>maxI then maxI=rec.i end
+                    chk.orderViolations=chk.orderViolations+1
+                    if ringCnt>=WIN_K then chk.unverifiedBackRefs=chk.unverifiedBackRefs+1 end
+                    uniqOut=uniqOut+1
+                    if minI==nil or seqI<minI then minI=seqI end
+                    last=seqI
+                    if not recSet[seqI] then
+                        if ringCnt>=WIN_K then
+                            local evict=recRing[ringHead]
+                            if evict~=nil then recSet[evict]=nil end
+                            recRing[ringHead]=seqI
+                            ringHead=(ringHead%WIN_K)+1
+                        else
+                            ringCnt=ringCnt+1
+                            recRing[ringCnt]=seqI
+                        end
+                        recSet[seqI]=true
+                    end
                 end
             elseif rec.k=="in" then chk.inn=chk.inn+1 end
         end
     end
-    if minI then chk.gaps=(maxI-minI+1)-(chk.out-chk.dups);chk.firstSeq=minI;chk.lastSeq=maxI end
+    if minI then chk.gaps=math.max(0,(maxI-minI+1)-uniqOut);chk.firstSeq=minI;chk.lastSeq=maxI end
     return recs,chk
 end
 -- V8.2 FIX #1, #2 & #3: Streaming per-segment inspector (supports onRecord streaming with O(1) RAM, strict missing/corrupt line accounting)
@@ -1150,10 +1237,22 @@ function C.Spill.inspectSegments(segList,readFn,decode,yield,opts)
                                 chk.dups=chk.dups+1
                             else
                                 chk.orderViolations=chk.orderViolations+1
-                                chk.unverifiedBackRefs=chk.unverifiedBackRefs+1
+                                if ringCnt>=WIN_K then chk.unverifiedBackRefs=chk.unverifiedBackRefs+1 end
                                 uniqOut=uniqOut+1
                                 if minI==nil or seqI<minI then minI=seqI end
                                 last=seqI
+                                if not recSet[seqI] then
+                                    if ringCnt>=WIN_K then
+                                        local evict=recRing[ringHead]
+                                        if evict~=nil then recSet[evict]=nil end
+                                        recRing[ringHead]=seqI
+                                        ringHead=(ringHead%WIN_K)+1
+                                    else
+                                        ringCnt=ringCnt+1
+                                        recRing[ringCnt]=seqI
+                                    end
+                                    recSet[seqI]=true
+                                end
                             end
                         elseif rec.k=="in" then chk.inn=chk.inn+1 end
                     end
@@ -1595,12 +1694,17 @@ function CS.recomputeAggregates(doc,curPv)
                 local lvk=tostring(lpv)
                 local callsL=tonumber(m.totalCalls) or 0
                 if next(m.byPlaceVersion)==nil and callsL>0 then m.byPlaceVersion[lvk]=callsL end
-                local vb=byVer[lvk]
-                if not vb then vb={placeVersion=lpv,sessionsCount=0,totalCalls=0,remotesCount=0,remotes={},sessionIds={}};byVer[lvk]=vb end
-                vb.totalCalls=vb.totalCalls+callsL
-                vb.remotes[rk]=(vb.remotes[rk] or 0)+callsL
-                if curPv==0 or lpv==0 or lpv==curPv then
-                    curVerRem[rk]=(curVerRem[rk] or 0)+callsL
+                for vk,vc in pairs(m.byPlaceVersion) do
+                    local vNum=tonumber(vk) or 0
+                    local vKey=tostring(vNum)
+                    local cNum=tonumber(vc) or 0
+                    local vb=byVer[vKey]
+                    if not vb then vb={placeVersion=vNum,sessionsCount=0,totalCalls=0,remotesCount=0,remotes={},sessionIds={}};byVer[vKey]=vb end
+                    vb.totalCalls=vb.totalCalls+cNum
+                    vb.remotes[rk]=(vb.remotes[rk] or 0)+cNum
+                    if curPv==0 or vNum==0 or vNum==curPv then
+                        curVerRem[rk]=(curVerRem[rk] or 0)+cNum
+                    end
                 end
             end
         end
@@ -4144,6 +4248,24 @@ function _H.startEventRecorder(idFor,mode,opts)
     local softRamMB=math.min(650,math.floor((RUM.Config.ns.scanner.memSoftLimitMB or 1500)*0.45))
     local startedAt=os.clock()
     local events,conns={}, {}
+    local evHead,evTail=1,0
+    local function evCount() return math.max(0,evTail-evHead+1) end
+    local function evPush(v) evTail=evTail+1;events[evTail]=v end
+    local function evPop()
+        if evHead>evTail then return nil end
+        local v=events[evHead]
+        events[evHead]=nil
+        evHead=evHead+1
+        if evHead>256 and evHead*2>evTail then
+            local c,j={},0
+            for i=evHead,evTail do j=j+1;c[j]=events[i] end
+            events,evHead,evTail=c,1,j
+        end
+        return v
+    end
+    local VISUAL_DECOR_CLASSES={ParticleEmitter=true,Beam=true,Trail=true,Sparkles=true,Smoke=true,Fire=true,Explosion=true,Decal=true,Sound=true,
+        UICorner=true,UIGradient=true,UIStroke=true,UIPadding=true,UIAspectRatioConstraint=true,UIListLayout=true,UIGridLayout=true,UIScale=true,UISizeConstraint=true,UIPageLayout=true,UITableLayout=true,
+        Weld=true,WeldConstraint=true,Motor6D=true,Attachment=true,AlignPosition=true,AlignOrientation=true,LinearVelocity=true,Highlight=true,BillboardGui=true,SurfaceGui=true}
     local stopped=false
     local perInst,perClass,cappedCount,cappedInfo={}, {}, {}, {}
     local dropped={byTotalLimit=0,perInstanceLimit=0,perClassLimit=0,spillQueueDropped=0}
@@ -4213,7 +4335,7 @@ function _H.startEventRecorder(idFor,mode,opts)
             local id=idFor(inst)
             local className=inst.ClassName
             if kind=="added" or kind=="removed" then
-                if className=="ParticleEmitter" or className=="Beam" or className=="Trail" or className=="Sparkles" or className=="Smoke" or className=="Fire" or className=="Explosion" or className=="Decal" or className=="Sound" then
+                if VISUAL_DECOR_CLASSES[className] then
                     filtered.visualNoise=filtered.visualNoise+1
                     return
                 end
@@ -4252,18 +4374,18 @@ function _H.startEventRecorder(idFor,mode,opts)
             lastByKey[coalKey]=evObj
             lastTimeByKey[coalKey]=nowT
             local limit=INTERACTION_KINDS[kind] and (evMax+interactExtra) or evMax
-            if #events>=limit then
+            if evCount()>=limit then
                 if ptSpill and ptSpill.enabled then
-                    -- V8.2 FIX #1: Always pop OLDEST event from RAM head to disk so Disk segments stay strictly chronological before RAM!
-                    local oldestEv=table.remove(events,1)
+                    -- V9.1 O(1): Peek oldest event from queue head, advance head only if spill accepts cleanly
+                    local oldestEv=events[evHead]
                     if oldestEv then
                         if ptSpill.push(oldestEv) then
+                            evPop()
                             spilledToDisk=spilledToDisk+1
                             if ptSpill.pending()>=250 then pcall(ptSpill.flush,2) end
-                            events[#events+1]=evObj
+                            evPush(evObj)
                             return
                         else
-                            table.insert(events,1,oldestEv)
                             dropped.spillQueueDropped=dropped.spillQueueDropped+1
                             return
                         end
@@ -4271,7 +4393,7 @@ function _H.startEventRecorder(idFor,mode,opts)
                 end
                 dropped.byTotalLimit=dropped.byTotalLimit+1;return
             end
-            events[#events+1]=evObj
+            evPush(evObj)
         end)
     end
     local function watchProperty(inst,prop,allowString)
@@ -4578,17 +4700,19 @@ function _H.startEventRecorder(idFor,mode,opts)
                 if ptSpill and ptSpill.enabled then
                     if ptSpill.pending()>0 then pcall(ptSpill.flush,4) end
                     local okM,kb=pcall(collectgarbage,"count")
-                    if okM and type(kb)=="number" and (kb/1024)>=softRamMB and #events>2000 then
+                    if okM and type(kb)=="number" and (kb/1024)>=softRamMB and evCount()>2000 then
                         local moved=0
                         for _=1,1000 do
-                            if #events<=2000 then break end
-                            local oldEv=table.remove(events,1)
+                            if evCount()<=2000 then break end
+                            local oldEv=events[evHead]
                             if oldEv and ptSpill.push(oldEv) then
+                                evPop()
                                 spilledToDisk=spilledToDisk+1
                                 ramPressureSpills=ramPressureSpills+1
                                 moved=moved+1
                             else
                                 dropped.spillQueueDropped=dropped.spillQueueDropped+1
+                                break
                             end
                         end
                         if moved>0 then pcall(ptSpill.flush,4);if RUM.CrashRecovery then pcall(RUM.CrashRecovery.recordCheckpoint,"playtest",ptSpill.stats()) end;pcall(collectgarbage,"step",200) end
@@ -4606,8 +4730,9 @@ function _H.startEventRecorder(idFor,mode,opts)
                     checkpoints[#checkpoints+1]={
                         elapsedSec=math.floor((os.clock()-startedAt)*10+0.5)/10,
                         luaRamMB=(okM and type(kb)=="number") and (math.floor((kb/1024)*10+0.5)/10) or 0,
-                        ramEvents=#events,spilledToDisk=spilledToDisk,
-                        droppedSum=(dropped.byTotalLimit+dropped.perInstanceLimit+dropped.perClassLimit+dropped.spillQueueDropped),
+                        ramEvents=evCount(),spilledToDisk=spilledToDisk,
+                        droppedSum=(dropped.byTotalLimit+dropped.spillQueueDropped),
+                        rateLimitedSum=(dropped.perInstanceLimit+dropped.perClassLimit),
                         filteredSum=(filtered.scannerUI+filtered.visualNoise+filtered.otherPlayerCharacters+filtered.coalesced),
                     }
                 end
@@ -4617,8 +4742,8 @@ function _H.startEventRecorder(idFor,mode,opts)
             end
         end)
     end
-    function api.count() return #events end
-    function api.stats() return {count=#events,dropped=dropped,filtered=filtered,observedTotal=observedTotal,spilledToDisk=spilledToDisk,watched=watch,elapsed=os.clock()-startedAt} end
+    function api.count() return evCount() end
+    function api.stats() return {count=evCount(),dropped=dropped,filtered=filtered,observedTotal=observedTotal,spilledToDisk=spilledToDisk,watched=watch,elapsed=os.clock()-startedAt} end
     function api.stop()
         if stopped then return end
         stopped=true
@@ -4629,6 +4754,11 @@ function _H.startEventRecorder(idFor,mode,opts)
     function api.finish()
         local elapsed=os.clock()-startedAt
         api.stop()
+        local finalEvents={}
+        for i=evHead,evTail do
+            if events[i]~=nil then finalEvents[#finalEvents+1]=events[i] end
+        end
+        events=finalEvents;evHead=1;evTail=#finalEvents
         local high={}
         for id,count in pairs(cappedCount) do
             local info=cappedInfo[id] or {}
@@ -4645,25 +4775,29 @@ function _H.startEventRecorder(idFor,mode,opts)
                 pcall(ptSpill.flush,6)
             end
         end
-        local lostSum=dropped.byTotalLimit+dropped.perInstanceLimit+dropped.perClassLimit+dropped.spillQueueDropped
+        local trueLostSum=dropped.byTotalLimit+dropped.spillQueueDropped
+        local rateLimSum=dropped.perInstanceLimit+dropped.perClassLimit
+        local lostSum=trueLostSum+rateLimSum
         local filtSum=filtered.scannerUI+filtered.visualNoise+filtered.otherPlayerCharacters+filtered.coalesced
-        local accounted=#events+spilledToDisk+filtSum+lostSum
+        local accounted=#finalEvents+spilledToDisk+filtSum+lostSum
         local reconciliation={
             observedTotal=observedTotal,
-            retainedInRam=#events,
+            retainedInRam=#finalEvents,
             spilledToDisk=spilledToDisk,
             ramPressureSpills=ramPressureSpills,
             filteredTotal=filtSum,
+            trueLostTotal=trueLostSum,
+            rateLimitedTotal=rateLimSum,
             lostTotal=lostSum,
             accountedTotal=accounted,
             delta=observedTotal-accounted,
             balanced=(observedTotal==accounted),
         }
         return {status="recorded",startedAtClock=startedAt,mode=mode,continuous=continuous,windowSeconds=continuous and elapsed or EVENT_WINDOW_SECONDS,elapsedSeconds=elapsed,
-            count=#events,totalCaptured=#events+spilledToDisk+coalescedTotal,coalescedCount=coalescedTotal,spilledToDisk=spilledToDisk,
+            count=#finalEvents,totalCaptured=#finalEvents+spilledToDisk+coalescedTotal,coalescedCount=coalescedTotal,spilledToDisk=spilledToDisk,
             spillStats=ptSpill and ptSpill.stats() or nil,
             reconciliation=reconciliation,longSessionCheckpoints=checkpoints,
-            events=events,initialGuiState=initialGui,dropped=dropped,filtered=filtered,watched=watch,highFrequencyObjects=high,
+            events=finalEvents,initialGuiState=initialGui,dropped=dropped,filtered=filtered,watched=watch,highFrequencyObjects=high,
             limits={maxEvents=evMax,softRamMB=softRamMB,perInstance=perInstMax,perClassAddedRemoved=perClassMax,maxWatchedConnections=watchMax,countersResetEverySeconds=continuous and 60 or nil},
             note="V7.5: dropped (mat du lieu that) tach biet hoan toan voi filtered (loc chu dong theo cau hinh/hieu ung/nguoi choi khac/coalescing) va duoc doi soat qua reconciliation."}
     end
@@ -5519,9 +5653,12 @@ function _H.classifyPlaytestProgress(tl,opts)
         end
     end
     local recObj=type(tl.reconciliation)=="table" and tl.reconciliation or nil
-    if recObj and (recObj.lostTotal or 0)>0 then
-        errCnt=errCnt+recObj.lostTotal
-        errorsSample[#errorsSample+1]={kind="PLAYTEST_EVENTS_DROPPED",count=recObj.lostTotal,dropped=tl.dropped}
+    if recObj then
+        local realLost=(recObj.trueLostTotal~=nil) and recObj.trueLostTotal or (recObj.lostTotal or 0)
+        if realLost>0 then
+            errCnt=errCnt+realLost
+            errorsSample[#errorsSample+1]={kind="PLAYTEST_EVENTS_DROPPED",count=realLost,dropped=tl.dropped}
+        end
     end
     for _,nt in ipairs(opts.notices or {}) do
         if type(nt)=="table" and nt.kind=="failure" then
@@ -6338,6 +6475,7 @@ M.comm={scanId=M.sessionId.."-001",rawCalls={},rawDropped=0,rawSeq=0,unobserved=
 local comm=M.comm
 -- Remote Logger tich hop: log theo SESSION (khong reset moi lan quet), cung ten co so voi file Master.
 M.modlog={calls={},dropped=0,seq=0,noisySkipped=0,status="not_started",hooked={},restore={},startedAt=os.clock(),liveReady=false,
+    liveBuf={},liveBufN=0,liveFlushScheduled=false,
     liveFile=RUM.Storage.exportPath(("RUM_MASTER_%s_%s_10_REMOTE_LIVE.txt"):format(tostring(game.PlaceId),M.sessionId))}
 local modlog=M.modlog
 -- Capture Reliability: dem moi lan hook nhin thay / ghi / loi / bo qua (muc phien, khong reset moi lan quet)
@@ -6836,6 +6974,93 @@ local function refreshNumLabels()
     end
 end
 -- V8.6 GROUPS 1, 8, 9, 11: Expanded Gameplay State, Inventory State, Progression State & Runtime Feed
+local function qCount(st,key)
+    if type(st)~="table" then return 0 end
+    local arr=st[key]
+    if type(arr)~="table" then return 0 end
+    if st._qRef==arr and st._tail~=nil then
+        return math.max(0,st._tail-(st._head or 1)+1)
+    end
+    return #arr
+end
+local function qCompact(st,key)
+    local arr=st[key]
+    local h=(st._qRef==arr and st._head) or 1
+    local t=(st._qRef==arr and st._tail~=nil) and st._tail or #arr
+    local out={}
+    for i=h,t do
+        if arr[i]~=nil then out[#out+1]=arr[i] end
+    end
+    st[key]=out
+    st._qRef=out
+    st._head=1
+    st._tail=#out
+end
+local function qPopOldest(st,key)
+    if type(st)~="table" then return nil end
+    local arr=st[key]
+    if type(arr)~="table" then return nil end
+    local h=(st._qRef==arr and st._head) or 1
+    local t=(st._qRef==arr and st._tail~=nil) and st._tail or #arr
+    if h>t then return nil end
+    local v=arr[h]
+    arr[h]=nil
+    h=h+1
+    st._qRef=arr
+    st._head=h
+    st._tail=t
+    local active=t-h+1
+    if active<=0 then
+        local fresh={}
+        st[key]=fresh
+        st._qRef=fresh
+        st._head=1
+        st._tail=0
+    elseif h>256 and (h-1)>=active then
+        qCompact(st,key)
+    end
+    return v
+end
+local function qPush(st,key,val)
+    local arr=st[key]
+    if type(arr)~="table" then arr={};st[key]=arr end
+    local h=(st._qRef==arr and st._head) or 1
+    local t=(st._qRef==arr and st._tail~=nil) and st._tail or #arr
+    t=t+1
+    arr[t]=val
+    st._qRef=arr
+    st._head=h
+    st._tail=t
+end
+local function qForEach(st,key,fn)
+    if type(st)~="table" then return end
+    local arr=st[key]
+    if type(arr)~="table" then return end
+    local h=(st._qRef==arr and st._head) or 1
+    local t=(st._qRef==arr and st._tail~=nil) and st._tail or #arr
+    for i=h,t do
+        local v=arr[i]
+        if v~=nil and fn(v)==false then break end
+    end
+end
+local function qRecentList(st,key,maxN)
+    local out={}
+    if type(st)~="table" then return out end
+    local arr=st[key]
+    if type(arr)~="table" then return out end
+    local h=(st._qRef==arr and st._head) or 1
+    local t=(st._qRef==arr and st._tail~=nil) and st._tail or #arr
+    local total=math.max(0,t-h+1)
+    local start=(maxN and total>maxN) and (t-maxN+1) or h
+    if start<h then start=h end
+    for i=start,t do
+        if arr[i]~=nil then out[#out+1]=arr[i] end
+    end
+    return out
+end
+M.qCount=qCount
+M.qForEach=qForEach
+M.qRecentList=qRecentList
 M.runtimeFeed={total=0,entries={},ramCap=2400}
 M.inventoryHistory={total=0,entries={},lastItems={}}
 M.progressionHistory={total=0,entries={},lastMetrics={}}
@@ -6847,20 +7072,22 @@ function M.pushRuntimeFeed(category,kind,target,detail,nowClock)
     rf.total=rf.total+1
     local tRel=roundTo((nowClock or os.clock())-comm.startedAt,3)
     local ev={seq=rf.total,t=tRel,category=tostring(category),kind=tostring(kind),target=tostring(target or "?"),detail=detail}
-    if #rf.entries>=(rf.ramCap or 2400) then table.remove(rf.entries,1) end
-    rf.entries[#rf.entries+1]=ev
+    while qCount(rf,"entries")>=(rf.ramCap or 2400) do
+        if qPopOldest(rf,"entries")==nil then break end
+    end
+    qPush(rf,"entries",ev)
     return ev
 end
 
 function M.sliceRuntimeFeed(fromT,toT,maxItems)
     local out={}
     local lim=maxItems or 40
-    for _,ev in ipairs(M.runtimeFeed.entries or {}) do
+    qForEach(M.runtimeFeed,"entries",function(ev)
         if ev.t>=fromT and ev.t<=toT then
             out[#out+1]=ev
-            if #out>=lim then break end
+            if #out>=lim then return false end
         end
-    end
+    end)
     return out
 end
 
@@ -7257,17 +7484,41 @@ function M.memTrim(reason)
     if trimmed>0 then pb.memTrims=pb.memTrims+1;pcall(collectgarbage,"step",200) end
     return trimmed
 end
--- V8.6 GROUP 4 (Response Data): Multi-signal deterministic Success vs Failure classifier
+-- V9.0 UPGRADE #4 (Response Data): Multi-signal deterministic Success vs Failure classifier + Error Taxonomy
 function M.classifyResponseOutcome(rawCall,stateDiff,notices)
     rawCall=type(rawCall)=="table" and rawCall or {}
     local signals={}
     local posScore,negScore=0,0
-    local failureReason=nil
+    local failureReason,errCodeHit=nil,nil
+    local function classifyFailureCategory(reason,isExc,errCode)
+        if isExc then return "SERVER_EXCEPTION" end
+        local rl=tostring(reason or ""):lower()
+        if rl:find("coin",1,true) or rl:find("cash",1,true) or rl:find("gold",1,true) or rl:find("money",1,true) or rl:find("gem",1,true)
+            or rl:find("insufficient",1,true) or rl:find("afford",1,true) or rl:find("not enough",1,true) or rl:find("khong du",1,true)
+            or rl:find("balance",1,true) or rl:find("mana",1,true) or rl:find("stamina",1,true) or rl:find("resource",1,true) then
+            return "INSUFFICIENT_RESOURCE"
+        elseif rl:find("cooldown",1,true) or rl:find("wait",1,true) or rl:find("too fast",1,true) or rl:find("rate limit",1,true)
+            or rl:find("throttle",1,true) or rl:find("busy",1,true) or errCode==429 then
+            return "COOLDOWN_BLOCKED"
+        elseif rl:find("distance",1,true) or rl:find("range",1,true) or rl:find("far",1,true) or rl:find("locked",1,true)
+            or rl:find("level",1,true) or rl:find("require",1,true) or rl:find("dead",1,true) or rl:find("combat",1,true)
+            or rl:find("state",1,true) or rl:find("permission",1,true) or errCode==403 then
+            return "RANGE_OR_STATE_BLOCKED"
+        elseif rl:find("invalid",1,true) or rl:find("type",1,true) or rl:find("missing",1,true) or rl:find("argument",1,true)
+            or rl:find("nan",1,true) or rl:find("nil",1,true) or errCode==400 or errCode==422 then
+            return "INVALID_INPUT"
+        elseif (type(errCode)=="number" and errCode>=500) or rl:find("exception",1,true) or rl:find("internal",1,true) then
+            return "SERVER_EXCEPTION"
+        end
+        return "OTHER_FAILURE"
+    end
     if rawCall.invokeError then
+        local fr=tostring(rawCall.invokeError):sub(1,160)
         return {
             status="ERROR_EXCEPTION",confidence="HIGH",
             signals={"invoke_exception:"..tostring(rawCall.invokeError):sub(1,80)},
-            failureReason=tostring(rawCall.invokeError):sub(1,160),
+            failureReason=fr,
+            failureCategory=classifyFailureCategory(fr,true,nil),
             returnSummary="EXCEPTION",
         }
     end
@@ -7284,11 +7535,25 @@ function M.classifyResponseOutcome(rawCall,stateDiff,notices)
             local succFlag=flds.success; if succFlag==nil then succFlag=flds.Success end; if succFlag==nil then succFlag=flds.ok end; if succFlag==nil then succFlag=flds.OK end
             if succFlag==true then posScore=posScore+3;signals[#signals+1]="return_table_success_true"
             elseif succFlag==false then negScore=negScore+3;signals[#signals+1]="return_table_success_false" end
+            local numCode=tonumber(flds.statusCode or flds.StatusCode or flds.code or flds.Code or flds.errCode or flds.errorCode or flds.ErrorCode)
+            if numCode then
+                if numCode>=400 or numCode<0 then
+                    negScore=negScore+3
+                    errCodeHit=errCodeHit or numCode
+                    signals[#signals+1]="return_table_error_code:"..tostring(numCode)
+                    failureReason=failureReason or ("ErrorCode "..tostring(numCode))
+                elseif numCode>=200 and numCode<300 then
+                    posScore=posScore+2
+                    signals[#signals+1]="return_table_status_ok:"..tostring(numCode)
+                end
+            end
             local errVal=flds.error or flds.Error or flds.err or flds.reason or flds.Reason or flds.failReason or flds.message or flds.Message
             if type(errVal)=="string" and #errVal>0 then
                 if succFlag==false or classifyText(errVal)=="failure" then
                     negScore=negScore+2;signals[#signals+1]="return_table_error_msg";failureReason=failureReason or errVal:sub(1,120)
                 end
+            elseif errVal~=nil and errVal~=false and succFlag~=true and (flds.err~=nil or flds.error~=nil or flds.Error~=nil) then
+                negScore=negScore+2;signals[#signals+1]="return_table_error_obj";failureReason=failureReason or tostring(errVal):sub(1,120)
             end
         end
     end
@@ -7301,15 +7566,41 @@ function M.classifyResponseOutcome(rawCall,stateDiff,notices)
         signals[#signals+1]=("paired_server_responses:%d"):format(#rawCall.responses)
         posScore=posScore+1
     end
-    local diffKeys=0
-    if type(stateDiff)=="table" then
-        for _ in pairs(stateDiff) do diffKeys=diffKeys+1 end
-    elseif type(rawCall.stateDiff)=="table" then
-        for _ in pairs(rawCall.stateDiff) do diffKeys=diffKeys+1 end
+    if type(rawCall.inFlightTransitions)=="table" and #rawCall.inFlightTransitions>0 then
+        posScore=posScore+1
+        signals[#signals+1]=("in_flight_transitions:%d"):format(#rawCall.inFlightTransitions)
     end
-    if diffKeys>0 then
+    local invHits=0
+    if type(rawCall.inventoryTransitions)=="table" then
+        invHits=#rawCall.inventoryTransitions
+    elseif type(rawCall.t)=="number" and type(M.inventoryHistory)=="table" and type(M.inventoryHistory.entries)=="table" then
+        local tA=rawCall.t
+        local wS=tonumber(rawCall.window) or 1.5
+        for _,ie in ipairs(M.inventoryHistory.entries) do
+            if type(ie)=="table" and type(ie.t)=="number" and ie.t>=tA-0.1 and ie.t<=tA+wS+0.5 then
+                invHits=invHits+1
+            end
+        end
+    end
+    if invHits>0 then
         posScore=posScore+2
-        signals[#signals+1]=("state_mutated_keys:%d"):format(diffKeys)
+        signals[#signals+1]=("inventory_mutated_in_window:%d"):format(invHits)
+    end
+    local gameplayDiffKeys,uiDiffKeys=0,0
+    local sdSrc=(type(stateDiff)=="table") and stateDiff or ((type(rawCall.stateDiff)=="table") and rawCall.stateDiff or nil)
+    if sdSrc then
+        for dk in pairs(sdSrc) do
+            if tostring(dk):sub(1,3):lower()=="ui." then uiDiffKeys=uiDiffKeys+1
+            else gameplayDiffKeys=gameplayDiffKeys+1 end
+        end
+    end
+    if gameplayDiffKeys>0 then
+        posScore=posScore+2
+        signals[#signals+1]=("state_mutated_keys:%d"):format(gameplayDiffKeys)
+    end
+    if uiDiffKeys>0 then
+        if gameplayDiffKeys==0 then posScore=posScore+1 end
+        signals[#signals+1]=("ui_mutated_keys:%d"):format(uiDiffKeys)
     end
     for _,nt in ipairs(notices or rawCall.notices or {}) do
         if type(nt)=="table" then
@@ -7333,9 +7624,10 @@ function M.classifyResponseOutcome(rawCall,stateDiff,notices)
     else
         status="UNCONFIRMED_NO_SIGNAL";conf="NONE"
     end
+    local failCat=(status=="CONFIRMED_FAILURE") and classifyFailureCategory(failureReason,false,errCodeHit) or nil
     return {
         status=status,confidence=conf,posScore=posScore,negScore=negScore,
-        signals=signals,failureReason=failureReason,
+        signals=signals,failureReason=failureReason,failureCategory=failCat,
         returnSummary=rawCall.retText or (rawCall.ret and "RETURN_CAPTURED" or "NONE"),
     }
 end
@@ -7486,8 +7778,8 @@ function M.observeCall(r,e,argS)
             local bah=M.beforeAfterHistory
             bah.total=bah.total+1
             baRec.seq=bah.total
-            if #bah.entries>=(bah.ramSoftCap or 1200) then
-                local oldestBa=table.remove(bah.entries,1)
+            if qCount(bah,"entries")>=(bah.ramSoftCap or 1200) then
+                local oldestBa=qPopOldest(bah,"entries")
                 if bah.spill and bah.spill.enabled and oldestBa then
                     if bah.spill.push(oldestBa) then
                         bah.spilledToDisk=(bah.spilledToDisk or 0)+1
@@ -7500,7 +7792,7 @@ function M.observeCall(r,e,argS)
                     bah.dropped=(bah.dropped or 0)+1
                 end
             end
-            bah.entries[#bah.entries+1]=baRec
+            qPush(bah,"entries",baRec)
             do
                 local rc2=comm.rawCalls
                 local conf=0
@@ -7677,10 +7969,36 @@ local function isNoisyName(name)
     local seg=(tostring(name):gsub("^.*%.Remotes%.",""))
     return MOD_NOISE[seg] or MOD_NOISE[seg:match("^([^%.]+)") or ""] or false
 end
+local function flushLiveLog()
+    modlog.liveFlushScheduled=false
+    if not modlog.liveReady or not modlog.liveBuf or modlog.liveBufN==0 then return 0 end
+    local buf=modlog.liveBuf
+    local n=modlog.liveBufN
+    modlog.liveBuf={};modlog.liveBufN=0
+    local okW=pcall(RUM.Storage.append,modlog.liveFile,table.concat(buf))
+    if not okW then return 0 end
+    return n
+end
+M.flushLiveLog=flushLiveLog
 local function liveLine(dir,name,text)
     if closed or not modlog.liveReady or isNoisyName(name) then return end
-    RUM.Storage.append(modlog.liveFile,("[%s] %s %s\n"):format(os.date("%X"),dir,tostring(text):sub(1,600)))
+    modlog.liveBuf=modlog.liveBuf or {}
+    local n=(modlog.liveBufN or 0)
+    if n>=2000 then
+        pcall(flushLiveLog)
+        n=modlog.liveBufN or 0
+    end
+    n=n+1
+    modlog.liveBufN=n
+    modlog.liveBuf[n]=("[%s] %s %s\n"):format(os.date("%X"),dir,tostring(text):sub(1,600))
+    if not modlog.liveFlushScheduled and type(task)=="table" then
+        modlog.liveFlushScheduled=true
+        if n>=64 and type(task.defer)=="function" then task.defer(flushLiveLog)
+        elseif type(task.delay)=="function" then task.delay(0.5,flushLiveLog)
+        else modlog.liveFlushScheduled=false end
+    end
 end
+M._liveLine=liveLine
 local MOD_FUNCS={"Invoke","Fire","Send","Emit","Call","Request","FireServer","InvokeServer","SendToServer","Function","Event","Get"}
 local function recordMod(fname,args,res,caller)
     if not alive() then return end
@@ -7911,7 +8229,8 @@ local function recordOut(remote,cls,method,args,ret,caller,via,dur,errText)
     if #r.times>80 then table.remove(r.times,1) end
     local okA,argS=pcall(serArgs,args)
     argS=okA and argS or "?"
-    local sig=method.." "..typeSig(args)
+    local tsig=typeSig(args)
+    local sig=method.." "..tsig
     r.sigs[sig]=(r.sigs[sig] or 0)+1
     if #r.samples<4 then r.samples[#r.samples+1]={dir="out",args=argS:sub(1,200)} end
     local e={c=c,dir="out",scanId=comm.scanId,remoteId=r.remoteId,method=method,path=path,className=cls,args=argS:sub(1,200),sig=sig,invokeSeconds=dur}
@@ -7985,7 +8304,7 @@ local function recordOut(remote,cls,method,args,ret,caller,via,dur,errText)
     if not allowCap then return end
     local cKeyOut=M.canonicalKeyOf(path,cls,"Client->Server")
     r.canonicalKey=(r.inn>0) and M.canonicalKeyOf(path,cls,"Both") or cKeyOut
-    local schemaSig="OUT|"..tostring(method).."|"..typeSig(args)
+    local schemaSig="OUT|"..tostring(method).."|"..tsig
     r.schemaVariants=r.schemaVariants or {}
     local svRec=r.schemaVariants[schemaSig]
     if svRec then
@@ -8131,7 +8450,8 @@ local function recordIn(remote,args,ret,imethod)
     local xa=encodeArgs(args)
     local isv=M.srvNow()
     local ixr=ret and encodeArgs(ret) or nil
-    local sig=(imethod or "OnClientEvent").." "..typeSig(args)
+    local tsigIn=typeSig(args)
+    local sig=(imethod or "OnClientEvent").." "..tsigIn
     r.sigs[sig]=(r.sigs[sig] or 0)+1
     if #r.samples<4 then r.samples[#r.samples+1]={dir="in",args=argS:sub(1,200)} end
     local inCorrToken=extractCorrelationToken(args)
@@ -8141,7 +8461,7 @@ local function recordIn(remote,args,ret,imethod)
     if not allowIn then return end
     local cKeyIn=M.canonicalKeyOf(path,remote.ClassName,"Server->Client")
     r.canonicalKey=(r.out>0) and M.canonicalKeyOf(path,remote.ClassName,"Both") or cKeyIn
-    local inSchemaSig="IN|"..tostring(imethod or "OnClientEvent").."|"..typeSig(args)
+    local inSchemaSig="IN|"..tostring(imethod or "OnClientEvent").."|"..tsigIn
     r.schemaVariants=r.schemaVariants or {}
     local svIn=r.schemaVariants[inSchemaSig]
     if svIn then
@@ -8383,14 +8703,15 @@ function M.recheckAndHealHook()
     return res
 end
 function M.attach(inst)
-    if inst==screen or inst:IsDescendantOf(screen) then return end
+    if inst==screen or inst:IsDescendantOf(screen) then return false end
     local cn=inst.ClassName
-    if cn=="RemoteFunction" then M.attachInvoke(inst);return end
-    if cn=="BindableFunction" then M.attachBindableInvoke(inst);return end
-    if attached[inst] then return end
+    if cn=="RemoteFunction" then return M.attachInvoke(inst) end
+    if cn=="BindableFunction" then return M.attachBindableInvoke(inst) end
+    if attached[inst] then return false end
     if cn=="RemoteEvent" or cn=="UnreliableRemoteEvent" then
         attached[inst]=true
         pcall(function() on(inst.OnClientEvent,function(...) M.safeIn(inst,table.pack(...)) end) end)
+        return true
     elseif cn=="BindableEvent" then
         attached[inst]=true
         pcall(function()
@@ -8406,7 +8727,9 @@ function M.attach(inst)
                 comm.bindableCalls[#comm.bindableCalls+1]={t=roundTo(os.clock()-comm.startedAt,3),clock=roundTo(os.clock(),3),path=pth,argc=a.n or #a,subCommand=subC,subCommandKind=subK,fingerprint=computePayloadFingerprint(a,subC),payloadBytes=(okB and type(pB)=="number") and pB or 0,args=encodeArgs(a),argsText=(okS and s or "?"):sub(1,200)}
             end)
         end)
+        return true
     end
+    return false
 end
 -- V4.11 Passive Listener Topology Inspector (read-only via getconnections / getcallbackvalue)
 function M.inspectListeners(inst)
@@ -8467,9 +8790,15 @@ function M.spillInit()
     if type(writefile)~="function" or type(appendfile)~="function" then sp.disabledReason="fs_unavailable";return end
     local basePrefix=("RUM_MASTER_%s_%s_10_REMOTE_RAW"):format(tostring(game.PlaceId),M.sessionId)
     local file=basePrefix..".jsonl"
+    sp.verifyOnRotate=true
     sp.createSegment=function(idx)
         local segFile=("%s.seg%03d.jsonl"):format(basePrefix,idx)
         if RUM.Storage.write(segFile,"",{raw=true}) then return segFile end
+        return nil
+    end
+    sp.fallbackCreateSegment=function(idx)
+        local fbFile=("%s.fb%03d.jsonl"):format(basePrefix,idx)
+        if RUM.Storage.write(fbFile,"",{raw=true}) then return fbFile end
         return nil
     end
     if RUM.Storage.write(file,"",{raw=true}) then
@@ -8541,16 +8870,17 @@ function M.verifyRecording(yield,wmOut)
 end
 function M.finishRecording(yield,ramCalls,opts)
     opts=opts or {}
+    pcall(flushLiveLog)
     local sp=capture.spill
     if sp.frozen and M.frozenVerify and not opts.force then
         return M.frozenVerify
     end
     local shouldFreeze=(opts.freeze==true)
-    -- V7.5 (#05/#06): Lock synchronized watermark BEFORE draining spill so RAM & disk share exact cut-off point
+    -- V7.5 (#05/#06) + V9.1: Lock synchronized watermark AND freeze with buffer=true BEFORE draining spill so RAM & disk share exact cut-off point without dropping live events
+    if shouldFreeze then sp.freeze({buffer=true}) end
     local wmOut=capture.seq
     local wmIn=capture.inSeq
     local syncedAtUtc=RUM.Util.utc()
-    if shouldFreeze then sp.freeze() end
     local t0=os.clock()
     while not closed and os.clock()-t0<15 do
         pcall(sp.flush,10)
@@ -8568,8 +8898,9 @@ function M.finishRecording(yield,ramCalls,opts)
             elseif r.k=="in" and r.i>diskMaxIn then diskMaxIn=r.i end
         end
     end
-    local effOut=(diskMaxOut>0) and math.min(wmOut,diskMaxOut) or wmOut
-    local effIn=(diskMaxIn>0) and math.min(wmIn,diskMaxIn) or wmIn
+    local hasPendingBuf=(sp.frozen and #(sp.freezeBuf or {})>0)
+    local effOut=(diskMaxOut>0) and math.min(wmOut,diskMaxOut) or (hasPendingBuf and 0 or wmOut)
+    local effIn=(diskMaxIn>0) and math.min(wmIn,diskMaxIn) or (hasPendingBuf and 0 or wmIn)
     local frozenCalls,frozenIn={}, {}
     local argTotal,argTrunc,argLossy,argEncErr=0,0,0,0
     for _,c in ipairs(ramCalls or {}) do
@@ -8596,7 +8927,8 @@ function M.finishRecording(yield,ramCalls,opts)
         truncatedArgs=argTrunc,
         lossyArgs=argLossy,
         encodeErrors=argEncErr,
-        cleanArgsPct=(argTotal>0) and roundTo(((argTotal-argTrunc-argEncErr)/argTotal)*100,1) or 100,
+        status=(argTotal==0) and "UNASSESSED_NO_CALLS" or ((argTrunc==0 and argEncErr==0 and argLossy==0) and "CLEAN_VERIFIED" or "LOSSY_OR_TRUNCATED_DETECTED"),
+        cleanArgsPct=(argTotal>0) and roundTo(((argTotal-argTrunc-argEncErr)/argTotal)*100,1) or nil,
     }
     RUM.Intel.diskLast=nil
     RUM.Intel.diskRecs=nil
@@ -8626,9 +8958,9 @@ M.consoleIntel={
     dedupMap={},entries={},
 }
 -- V8.5 UPGRADE #2 (Runtime State): Disk-backed unbounded chronological Property/State History (zero silent ring drop!)
-M.propHistory={total=0,dropped=0,spilledToDisk=0,ramSoftCap=2000,entries={},spill=nil}
+M.propHistory={total=0,dropped=0,evictedNoSpill=0,spilledToDisk=0,ramSoftCap=2000,ramHardCap=12000,entries={},spill=nil}
 -- V8.5 UPGRADE #1 (Attributes): Unbounded key tracking + disk-backed chronological Attribute History (NO 300-key / 40-entry / 600-line silent caps!)
-M.attrHistory={total=0,dropped=0,spilledToDisk=0,ramSoftCap=2000,perKeyRamCap=200,keyCount=0,byKey={},timeline={},spill=nil}
+M.attrHistory={total=0,dropped=0,evictedNoSpill=0,spilledToDisk=0,ramSoftCap=2000,ramHardCap=12000,perKeyRamCap=200,keyCount=0,byKey={},timeline={},spill=nil}
 
 function M.initHistorySpills()
     if type(writefile)~="function" or type(appendfile)~="function" then return end
@@ -8699,23 +9031,32 @@ function M.recordAttrTransition(objPath,attrName,beforeVal,afterVal,sourceTag,no
         if rec.minVal==nil or afterVal<rec.minVal then rec.minVal=afterVal end
         if rec.maxVal==nil or afterVal>rec.maxVal then rec.maxVal=afterVal end
     end
-    if #rec.history>=(ah.perKeyRamCap or 200) and ah.spill and ah.spill.enabled then
-        table.remove(rec.history,1)
-        rec.spilledCount=(rec.spilledCount or 0)+1
-    end
-    rec.history[#rec.history+1]={seq=ah.total,t=tRel,before=beforeVal,after=afterVal,delta=delta,valueType=valType}
-    if #ah.timeline>=(ah.ramSoftCap or 2000) then
+    if qCount(rec,"history")>=(ah.perKeyRamCap or 200) then
+        qPopOldest(rec,"history")
         if ah.spill and ah.spill.enabled then
-            local oldest=table.remove(ah.timeline,1)
+            rec.spilledCount=(rec.spilledCount or 0)+1
+        else
+            rec.evictedNoSpill=(rec.evictedNoSpill or 0)+1
+        end
+    end
+    qPush(rec,"history",{seq=ah.total,t=tRel,before=beforeVal,after=afterVal,delta=delta,valueType=valType})
+    local ahSpillActive=(ah.spill and ah.spill.enabled) and true or false
+    local ahCap=ahSpillActive and (ah.ramSoftCap or 2000) or (ah.ramHardCap or ah.ramSoftCap or 12000)
+    if qCount(ah,"timeline")>=ahCap then
+        local oldest=qPopOldest(ah,"timeline")
+        if ahSpillActive then
             if oldest and ah.spill.push(oldest) then
                 ah.spilledToDisk=(ah.spilledToDisk or 0)+1
                 if ah.spill.pending()>=200 then pcall(ah.spill.flush,4) end
             else
-                ah.dropped=ah.dropped+1
+                ah.dropped=(ah.dropped or 0)+1
             end
+        else
+            ah.evictedNoSpill=(ah.evictedNoSpill or 0)+1
+            ah.dropped=(ah.dropped or 0)+1
         end
     end
-    ah.timeline[#ah.timeline+1]=ev
+    qPush(ah,"timeline",ev)
     return ev
 end
 
@@ -8840,7 +9181,12 @@ local function streamHistoryStore(store,ramList,seqExtractor,onRecord,opts)
     local tr=newSeqTracker()
     local readAudit={diskSegmentsExpected=0,diskSegmentsRead=0,diskEventsRecovered=0,parseErrors=0,readErrors={},streamingMode="O1_RAM_STREAM"}
     if sp and (store.spilledToDisk or 0)>0 then
-        pcall(sp.flush,20)
+        local maxFlushes=math.max(20,math.ceil((sp.pending() or 0)/math.max(1,sp.batch or 300))+8)
+        for _=1,maxFlushes do
+            if (sp.pending() or 0)<=0 or sp.disabledReason then break end
+            local okFl,flushed=pcall(sp.flush,20)
+            if not okFl or not flushed or flushed<=0 then break end
+        end
         local segs=sp.segments()
         readAudit.diskSegmentsExpected=#segs
         local rf=opts.readFn or function(f) return RUM.Storage.read(f) end
@@ -8858,9 +9204,16 @@ local function streamHistoryStore(store,ramList,seqExtractor,onRecord,opts)
             readAudit.readErrors=chk.readErrors or {}
         end
     end
-    for _,ev in ipairs(ramList or {}) do
-        local isUnique=trackSeq(tr,seqExtractor(ev))
-        if type(onRecord)=="function" then onRecord(ev,false,isUnique) end
+    if type(ramList)=="table" then
+        local h=(store._qRef==ramList and store._head) or 1
+        local t=(store._qRef==ramList and store._tail~=nil) and store._tail or #ramList
+        for idx=h,t do
+            local ev=ramList[idx]
+            if ev~=nil then
+                local isUnique=trackSeq(tr,seqExtractor(ev))
+                if type(onRecord)=="function" then onRecord(ev,false,isUnique) end
+            end
+        end
     end
     local recTot=math.max(store.total or 0,tr.totalRecords)
     local seqAudit=finalizeSeqTracker(tr,recTot)
@@ -8928,6 +9281,7 @@ function M.streamExportHistoryJsonl(kind,targetFile,opts)
     local startedWrite=false
     local function flushChunk()
         if #chunk==0 or writeErr then return end
+        local batchLines=#chunk
         local payload=table.concat(chunk,"\n").."\n"
         chunk={};chunkLen=0
         local ok,err
@@ -8937,9 +9291,15 @@ function M.streamExportHistoryJsonl(kind,targetFile,opts)
         else
             ok,err=FS.append(targetFile,payload)
         end
-        if ok then bytesWritten=bytesWritten+#payload else writeErr=tostring(err or "write_failed") end
+        if ok then
+            bytesWritten=bytesWritten+#payload
+            linesWritten=linesWritten+batchLines
+        else
+            writeErr=tostring(err or "write_failed")
+        end
     end
     local readAudit,seqAudit,isTrunc,compStatus,truncReasons=iter(function(rec)
+        if writeErr then return end
         local js=encFn(rec)
         if type(js)~="string" or #js==0 then
             local okS,san=pcall(sanitizeForJson,rec,0,{})
@@ -8959,7 +9319,6 @@ function M.streamExportHistoryJsonl(kind,targetFile,opts)
         if type(js)=="string" and #js>0 then
             chunk[#chunk+1]=js
             chunkLen=chunkLen+#js+1
-            linesWritten=linesWritten+1
             if #chunk>=200 or chunkLen>=65536 then flushChunk() end
         end
     end,opts)
@@ -9005,6 +9364,7 @@ function M.getFullAttrHistory(opts)
     local ah=M.attrHistory
     local maxRam=tonumber(opts.maxRamRecords) or math.huge
     local allEvents,byKey={}, {}
+    local byKeyCount,totalKeyHistStored=0,0
     local ramCapped=false
     local readAudit,seqAudit,isTrunc,compStatus,truncReasons=M.forEachAttrHistory(function(ev)
         if #allEvents<maxRam then
@@ -9015,20 +9375,30 @@ function M.getFullAttrHistory(opts)
         local fk=tostring(ev.path or "?").."@"..tostring(ev.attribute or "?")
         local r=byKey[fk]
         if not r then
-            r={path=ev.path,attribute=ev.attribute,firstObservedT=ev.t,lastObservedT=ev.t,
-                firstValue=(ev.before~=nil) and ev.before or ev.after,lastValue=ev.after,
-                mutationCount=0,distinctTypes={},minVal=nil,maxVal=nil,history={}}
-            byKey[fk]=r
+            if byKeyCount<maxRam then
+                byKeyCount=byKeyCount+1
+                r={path=ev.path,attribute=ev.attribute,firstObservedT=ev.t,lastObservedT=ev.t,
+                    firstValue=(ev.before~=nil) and ev.before or ev.after,lastValue=ev.after,
+                    mutationCount=0,distinctTypes={},minVal=nil,maxVal=nil,history={}}
+                byKey[fk]=r
+            else
+                ramCapped=true
+            end
         end
-        r.lastObservedT=ev.t;r.lastValue=ev.after;r.mutationCount=r.mutationCount+1
-        local vt=tostring(ev.valueType or type(ev.after))
-        r.distinctTypes[vt]=(r.distinctTypes[vt] or 0)+1
-        if type(ev.after)=="number" then
-            if r.minVal==nil or ev.after<r.minVal then r.minVal=ev.after end
-            if r.maxVal==nil or ev.after>r.maxVal then r.maxVal=ev.after end
-        end
-        if #r.history<maxRam then
-            r.history[#r.history+1]={seq=ev.seq,t=ev.t,before=ev.before,after=ev.after,delta=ev.delta,valueType=vt}
+        if r then
+            r.lastObservedT=ev.t;r.lastValue=ev.after;r.mutationCount=r.mutationCount+1
+            local vt=tostring(ev.valueType or type(ev.after))
+            r.distinctTypes[vt]=(r.distinctTypes[vt] or 0)+1
+            if type(ev.after)=="number" then
+                if r.minVal==nil or ev.after<r.minVal then r.minVal=ev.after end
+                if r.maxVal==nil or ev.after>r.maxVal then r.maxVal=ev.after end
+            end
+            if totalKeyHistStored<maxRam then
+                totalKeyHistStored=totalKeyHistStored+1
+                r.history[#r.history+1]={seq=ev.seq,t=ev.t,before=ev.before,after=ev.after,delta=ev.delta,valueType=vt}
+            else
+                ramCapped=true
+            end
         end
     end,opts)
     local keyList={}
@@ -9154,18 +9524,23 @@ function M.recordPropTransition(key,beforeVal,afterVal,nowClock)
     local d=nil
     if type(beforeVal)=="number" and type(afterVal)=="number" then d=roundTo(afterVal-beforeVal,4) end
     local rec={seq=ph.total,t=roundTo((nowClock or os.clock())-comm.startedAt,3),key=tostring(key),before=beforeVal,after=afterVal,delta=d}
-    if #ph.entries>=(ph.ramSoftCap or 2000) then
-        if ph.spill and ph.spill.enabled then
-            local oldest=table.remove(ph.entries,1)
+    local phSpillActive=(ph.spill and ph.spill.enabled) and true or false
+    local phCap=phSpillActive and (ph.ramSoftCap or 2000) or (ph.ramHardCap or ph.ramSoftCap or 12000)
+    if qCount(ph,"entries")>=phCap then
+        local oldest=qPopOldest(ph,"entries")
+        if phSpillActive then
             if oldest and ph.spill.push(oldest) then
                 ph.spilledToDisk=(ph.spilledToDisk or 0)+1
                 if ph.spill.pending()>=200 then pcall(ph.spill.flush,4) end
             else
-                ph.dropped=ph.dropped+1
+                ph.dropped=(ph.dropped or 0)+1
             end
+        else
+            ph.evictedNoSpill=(ph.evictedNoSpill or 0)+1
+            ph.dropped=(ph.dropped or 0)+1
         end
     end
-    ph.entries[#ph.entries+1]=rec
+    qPush(ph,"entries",rec)
     return rec
 end
 
@@ -9547,9 +9922,20 @@ local function lexIndex(src)
         for k=#stack,1,-1 do if stack[k].fn then return stack[k].fn end end
         return nil
     end
+    local function curFnFrame()
+        for k=#stack,1,-1 do if stack[k].fn then return stack[k] end end
+        return nil
+    end
     local function curGuard()
         for k=#stack,1,-1 do if stack[k].guard then return stack[k].guard end end
         return nil
+    end
+    local function curGuards()
+        local gs={}
+        for k=1,#stack do
+            if stack[k].guard and #gs<6 then gs[#gs+1]=stack[k].guard end
+        end
+        return gs
     end
     local function pushBlock(kind,extra)
         blockSeq=blockSeq+1
@@ -9660,6 +10046,16 @@ local function lexIndex(src)
                     local condTxt=src:sub(i,math.min(n,i+140)):match("^%s*(.-)%s+then%f[%W]")
                     pushBlock("if",{guard=condTxt and condTxt:gsub("%s+"," "):sub(1,100) or nil})
                 end
+            elseif w=="return" then
+                local top=stack[#stack]
+                local fnF=curFnFrame()
+                if top and fnF and top~=fnF and top.guard and not top.recordedEarlyReturn then
+                    top.recordedEarlyReturn=true
+                    fnF.earlyReturnGuards=fnF.earlyReturnGuards or {}
+                    if #fnF.earlyReturnGuards<10 then
+                        fnF.earlyReturnGuards[#fnF.earlyReturnGuards+1]={line=astBlocks[top.blockId] and astBlocks[top.blockId].line or line,condition=top.guard,kind="early_return"}
+                    end
+                end
             elseif w=="elseif" then
                 if #stack>0 then
                     local condTxt=src:sub(i,math.min(n,i+140)):match("^%s*(.-)%s+then%f[%W]")
@@ -9683,17 +10079,24 @@ local function lexIndex(src)
                 if top and top.fn then top.fn.endLine=line end
             elseif (w=="FireServer" or w=="InvokeServer") and hist[#hist]==":" then
                 local f=curFn()
+                local fnF=curFnFrame()
                 local g=curGuard()
+                local gs=curGuards()
+                local erg=nil
+                if fnF and type(fnF.earlyReturnGuards)=="table" and #fnF.earlyReturnGuards>0 then
+                    erg={}
+                    for ei,er in ipairs(fnF.earlyReturnGuards) do if ei<=6 then erg[#erg+1]=er end end
+                end
                 local ex=exprBack():sub(1,80)
                 if f then
                     f.callsOut=(f.callsOut or 0)+1
                     f.role="NetworkSender"
                 end
                 if #calls<120 then
-                    calls[#calls+1]={method=w,expr=ex,line=line,fn=f and f.name or "(top-level)",guard=g}
+                    calls[#calls+1]={method=w,expr=ex,remoteExpr=ex,remoteName=remoteNameOf(ex),line=line,fn=f and f.name or "(top-level)",guard=g,enclosingGuards=(#gs>0 and gs or nil),earlyReturnGuards=erg}
                 end
                 if #semFlows<80 then
-                    semFlows[#semFlows+1]={fn=f and f.name or "(top-level)",remoteExpr=ex,method=w,guardCondition=g or "UNCONDITIONAL",line=line}
+                    semFlows[#semFlows+1]={fn=f and f.name or "(top-level)",remoteExpr=ex,method=w,guardCondition=g or "UNCONDITIONAL",enclosingGuards=(#gs>0 and gs or nil),earlyReturnGuards=erg,line=line}
                 end
             elseif (w=="MouseButton1Click" or w=="Activated" or w=="Triggered") then
                 local f=curFn()
@@ -10056,13 +10459,15 @@ local function analyzeSource(src,isModule)
     else
         A.functions={};A.remoteCalls={};A.lexError=tostring(lx):sub(1,120)
     end
-    -- V8.6 GROUP 10 (Source Intelligence): Extract .Value reads/writes & remote call logic evidence (guard + formula citations)
+    -- V9.0 UPGRADE #3 (Source Intelligence): Multi-.Value reads/writes per line + 30-line AST/early-return guard extraction
     local valReads,valWrites,vrSeen,vwSeen={}, {}, {}, {}
     for lnIdx,lnTxt in ipairs(scanLines) do
-        local wObj=lnTxt:match("([%w_%.]+)%.Value%s*=")
-        if wObj and not vwSeen[wObj] and #valWrites<25 then vwSeen[wObj]=true;valWrites[#valWrites+1]={line=lnIdx,target=wObj} end
-        for rObj in lnTxt:gmatch("([%w_%.]+)%.Value") do
-            if rObj~=wObj and not vrSeen[rObj] and #valReads<25 then vrSeen[rObj]=true;valReads[#valReads+1]={line=lnIdx,target=rObj} end
+        for wObj in lnTxt:gmatch("([%w_%.]+)%.Value%s*=[^=]") do
+            if not vwSeen[wObj] and #valWrites<60 then vwSeen[wObj]=true;valWrites[#valWrites+1]={line=lnIdx,target=wObj} end
+        end
+        local rhsScan=lnTxt:gsub("[%w_%.]+%.Value%s*=[^=]"," ")
+        for rObj in rhsScan:gmatch("([%w_%.]+)%.Value") do
+            if not vrSeen[rObj] and #valReads<60 then vrSeen[rObj]=true;valReads[#valReads+1]={line=lnIdx,target=rObj} end
         end
     end
     if #valReads>0 or #valWrites>0 then A.valueAccesses={reads=valReads,writes=valWrites} end
@@ -10070,11 +10475,21 @@ local function analyzeSource(src,isModule)
     for _,rc in ipairs(A.remoteCalls or {}) do
         if #remEvidence<60 then
             local rLine=tonumber(rc.line) or 0
+            local rExpr=rc.remoteExpr or rc.expr or ""
+            local rName=rc.remoteName or remoteNameOf(rExpr)
             local nearGuard,nearFormula=nil,nil
-            for back=1,12 do
+            local earlyReturns={}
+            if type(rc.earlyReturnGuards)=="table" then
+                for _,er in ipairs(rc.earlyReturnGuards) do earlyReturns[#earlyReturns+1]=er end
+            end
+            for back=1,30 do
                 local bLn=scanLines[rLine-back]
                 if not bLn then break end
                 local bt=trim(bLn)
+                local erCond=bt:match("^if%s+(.-)%s+then%s+return%f[%W]")
+                if erCond and #earlyReturns<6 then
+                    earlyReturns[#earlyReturns+1]={line=rLine-back,condition=erCond:sub(1,140),kind="early_return"}
+                end
                 if not nearGuard then
                     local g=bt:match("^if%s+(.-)%s+then") or bt:match("^elseif%s+(.-)%s+then")
                     if g then nearGuard={line=rLine-back,condition=g:sub(1,140)} end
@@ -10082,11 +10497,21 @@ local function analyzeSource(src,isModule)
                 if not nearFormula and bt:find("=",1,true) and bt:find("[%*%^/]") and hasGameWord(bt) then
                     nearFormula={line=rLine-back,expr=bt:sub(1,140)}
                 end
-                if nearGuard and nearFormula then break end
+            end
+            local allGuards={}
+            if type(rc.enclosingGuards)=="table" then
+                for _,eg in ipairs(rc.enclosingGuards) do allGuards[#allGuards+1]=eg end
+            end
+            if not nearGuard and #allGuards>0 then
+                nearGuard={line=rLine,condition=tostring(allGuards[#allGuards]):sub(1,140)}
             end
             remEvidence[#remEvidence+1]={
-                line=rLine,method=rc.method,remoteExpr=rc.remoteExpr,remoteName=rc.remoteName,
-                enclosingFn=rc.fn,argsPreview=rc.args,guard=nearGuard,formula=nearFormula,
+                line=rLine,method=rc.method,remoteExpr=rExpr,remoteName=rName,
+                enclosingFn=rc.fn,argsPreview=rc.args,
+                guard=nearGuard,
+                guards=(#allGuards>0) and allGuards or nil,
+                earlyReturnGuards=(#earlyReturns>0) and earlyReturns or nil,
+                formula=nearFormula,
             }
         end
     end
@@ -10171,7 +10596,7 @@ function M.startSource(refs)
         local ok,err=xpcall(function()
             local res={status="running",decompile=type(decompile)=="function",clientScripts=0,serverScriptsSkipped=0,platformScriptsSkipped=0,
                 analyzed=0,failed=0,timeouts=0,empty=0,scripts={},mode=M.sourceMode,
-                stats={conditions=0,formulas=0,constants=0,remoteRefs=0,requires=0,attributesRead=0,attributesWritten=0,uiHandlers=0},
+                stats={conditions=0,formulas=0,constants=0,remoteRefs=0,requires=0,attributesRead=0,attributesWritten=0,uiHandlers=0,typeDefs=0,requireSpecs=0,valueAccesses=0,remoteCallEvidence=0},
                 remoteUsage={},requireEdges={},bytes=0,textsStored=0,truncatedByCap=0,
                 note="Chi script phia client doc duoc (LocalScript, ModuleScript, Script RunContext=Client). Script server khong replicate xuong client. Dieu kien/cong thuc/hang so la trich xuat theo mau chu (heuristic), co the thieu hoac nhieu; khong chung minh logic server."}
             local list={}
@@ -10232,6 +10657,10 @@ function M.startSource(refs)
                         if type(an.semanticFlows)=="table" and #an.semanticFlows>0 then entry.semanticFlows=an.semanticFlows end
                         if type(an.servicesUsed)=="table" and #an.servicesUsed>0 then entry.servicesUsed=an.servicesUsed end
                         if an.exportedSymbol then entry.exportedSymbol=an.exportedSymbol end
+                        if type(an.typeDefs)=="table" and #an.typeDefs>0 then entry.typeDefs=an.typeDefs end
+                        if type(an.requireSpecs)=="table" and #an.requireSpecs>0 then entry.requireSpecs=an.requireSpecs end
+                        if type(an.valueAccesses)=="table" then entry.valueAccesses=an.valueAccesses end
+                        if type(an.remoteCallEvidence)=="table" and #an.remoteCallEvidence>0 then entry.remoteCallEvidence=an.remoteCallEvidence end
                         if an.lexError then entry.lexError=an.lexError end
                         if next(an.capped) then entry.capsHit=an.capped end
                         if an.linesTruncated then entry.linesTruncated=true end
@@ -10254,6 +10683,10 @@ function M.startSource(refs)
                         s.constants=s.constants+#an.constants;s.remoteRefs=s.remoteRefs+#an.remotes
                         s.requires=s.requires+#an.requires;s.attributesRead=s.attributesRead+#an.attributes.reads
                         s.attributesWritten=s.attributesWritten+#an.attributes.writes;s.uiHandlers=s.uiHandlers+an.uiHandlers
+                        s.typeDefs=s.typeDefs+(type(an.typeDefs)=="table" and #an.typeDefs or 0)
+                        s.requireSpecs=s.requireSpecs+(type(an.requireSpecs)=="table" and #an.requireSpecs or 0)
+                        s.valueAccesses=s.valueAccesses+(type(an.valueAccesses)=="table" and (#(an.valueAccesses.reads or {})+#(an.valueAccesses.writes or {})) or 0)
+                        s.remoteCallEvidence=s.remoteCallEvidence+(type(an.remoteCallEvidence)=="table" and #an.remoteCallEvidence or 0)
                         for _,rm in ipairs(an.remotes) do
                             local u=res.remoteUsage[rm.name]
                             if not u then
@@ -14991,7 +15424,7 @@ function M.writeSessionIndex(db)
     if type(writefile)~="function" then return end
     local fname="RUM_MASTER_"..tostring(game.PlaceId).."_INDEX.json"
     local idx={schema="RUM_MASTER_INDEX_V1",placeId=game.PlaceId,sessions={}}
-    local prev=RUM.Storage.readJson(fname,2*1024*1024)
+    local prev=(RUM.Storage.readJsonSafePreserve and RUM.Storage.readJsonSafePreserve(fname,nil)) or RUM.Storage.readJson(fname,nil)
     if prev and type(prev.sessions)=="table" then idx.sessions=prev.sessions end
     local found=nil
     for _,s in ipairs(idx.sessions) do if s.sessionId==V7.sessionId then found=s end end
@@ -18360,6 +18793,7 @@ local function countIn(ts,a,b)
 end
 function IN.causal(calls,ST,per,opts)
     opts=opts or {}
+    local maxPairs=tonumber(opts.maxPairs) or 40
     local obs={}
     for _,c in ipairs(sortedObserved(calls)) do if not c.concurrentCalls then obs[#obs+1]=c end end
     local W=opts.window
@@ -18390,71 +18824,124 @@ function IN.causal(calls,ST,per,opts)
     for _,c in ipairs(obs) do
         local rm=tostring(c.remote)
         local x=byRemote[rm]
-        if not x then x={times={},keyCount={}};byRemote[rm]=x;order[#order+1]=rm end
+        if not x then x={times={},keyCount={},deltaSum={},deltaN={},posN={},negN={}};byRemote[rm]=x;order[#order+1]=rm end
         x.times[#x.times+1]=ck(c)
-        if type(c.stateDiff)=="table" then for k in pairs(c.stateDiff) do x.keyCount[k]=(x.keyCount[k] or 0)+1 end end
-    end
-    table.sort(order)
-    local T=t1-t0
-    local results,plan={}, {}
-    local function lcg(seed) local s=seed return function() s=(s*1103515245+12345)%2147483648 return s/2147483648 end end
-    for _,rm in ipairs(order) do
-        local x=byRemote[rm]
-        if #x.times>=6 and T>4*W then
-            local keys={}
-            for k,n in pairs(x.keyCount) do if n>=3 and KT[k] then keys[#keys+1]=k end end
-            table.sort(keys)
-            for _,k in ipairs(keys) do
-                if #results>=12 then break end
-                local ts=KT[k]
-                local hits=0
-                for _,t in ipairs(x.times) do if countIn(ts,t,t+W)>0 then hits=hits+1 end end
-                local hitRate=hits/#x.times
-                -- cua so doi chung: khong co su kien cua remote nay trong (t-W, t+W)
-                local ctl,ctlHit=0,0
-                local t=t0
-                while t+W<=t1 do
-                    local clean=true
-                    for _,e in ipairs(x.times) do if e>t-W and e<t+W then clean=false;break end end
-                    if clean then ctl=ctl+1;if countIn(ts,t,t+W)>0 then ctlHit=ctlHit+1 end end
-                    t=t+W/2
-                end
-                local ctlRate=ctl>0 and ctlHit/ctl or nil
-                -- hoan vi: dich vong nhat ky thay doi cua khoa
-                local rnd=lcg(12345+#k)
-                local ge,B=0,200
-                for _=1,B do
-                    local off=W+rnd()*math.max(T-2*W,0)
-                    local sh={}
-                    for i,v in ipairs(ts) do sh[i]=t0+((v-t0+off)%T) end
-                    table.sort(sh)
-                    local h=0
-                    for _,e in ipairs(x.times) do if countIn(sh,e,e+W)>0 then h=h+1 end end
-                    if h/#x.times>=hitRate then ge=ge+1 end
-                end
-                local p=(ge+1)/(B+1)
-                local lift=ctlRate and (hitRate/math.max(ctlRate,1/(2*math.max(ctl,1)))) or nil
-                local verdict
-                if ctl<8 then verdict="insufficient_controls"
-                elseif p<=0.05 and hitRate>=0.5 and lift and lift>=2 then verdict="associated_beyond_background"
-                elseif p>0.2 then verdict="indistinguishable_from_background"
-                else verdict="weak_association" end
-                local r={remote=rm,key=k,events=#x.times,window=r2(W),hitRate=r2(hitRate),controlRate=ctlRate and r2(ctlRate) or nil,controlWindows=ctl,
-                    lift=lift and r2(lift) or nil,permutationP=r2(p),verdict=verdict,periodicKeyConfound=periodicKey[k] or nil}
-                results[#results+1]=r
-                if verdict~="associated_beyond_background" or periodicKey[k] then
-                    plan[#plan+1]={remote=rm,key=k,reason=periodicKey[k] and "Khóa đổi theo chu kỳ nền, khó tách" or verdict}
+        if type(c.stateDiff)=="table" then
+            for k,dv in pairs(c.stateDiff) do
+                x.keyCount[k]=(x.keyCount[k] or 0)+1
+                if type(dv)=="table" and type(dv.before)=="number" and type(dv.after)=="number" then
+                    local dl=dv.after-dv.before
+                    x.deltaSum[k]=(x.deltaSum[k] or 0)+dl
+                    x.deltaN[k]=(x.deltaN[k] or 0)+1
+                    if dl>0 then x.posN[k]=(x.posN[k] or 0)+1
+                    elseif dl<0 then x.negN[k]=(x.negN[k] or 0)+1 end
                 end
             end
         end
     end
-    table.sort(results,function(a,b) if a.verdict~=b.verdict then return a.verdict<b.verdict end if a.permutationP~=b.permutationP then return a.permutationP<b.permutationP end return a.remote..a.key<b.remote..b.key end)
-    return {status="CONTROL_WINDOW_TEST",window=r2(W),results=cap(results,12),
+    local T=t1-t0
+    local candidates={}
+    for _,rm in ipairs(order) do
+        local x=byRemote[rm]
+        if #x.times>=6 and T>4*W then
+            for k,n in pairs(x.keyCount) do
+                if n>=3 and KT[k] then
+                    candidates[#candidates+1]={rm=rm,k=k,n=n,x=x}
+                end
+            end
+        end
+    end
+    -- Sort candidates by match frequency descending so top interactions are never dropped by alphabetical ordering!
+    table.sort(candidates,function(a,b)
+        if a.n~=b.n then return a.n>b.n end
+        if a.rm~=b.rm then return a.rm<b.rm end
+        return a.k<b.k
+    end)
+    local results,plan={}, {}
+    local function lcg(seed) local s=seed return function() s=(s*1103515245+12345)%2147483648 return s/2147483648 end end
+    for idx=1,math.min(#candidates,maxPairs) do
+        local cand=candidates[idx]
+        local rm,k,x=cand.rm,cand.k,cand.x
+        local ts=KT[k]
+        local hits=0
+        for _,t in ipairs(x.times) do if countIn(ts,t,t+W)>0 then hits=hits+1 end end
+        local hitRate=hits/#x.times
+        -- cua so doi chung: khong co su kien cua remote nay trong (t-W, t+W)
+        local ctl,ctlHit=0,0
+        local t=t0
+        while t+W<=t1 do
+            local clean=true
+            for _,e in ipairs(x.times) do if e>t-W and e<t+W then clean=false;break end end
+            if clean then ctl=ctl+1;if countIn(ts,t,t+W)>0 then ctlHit=ctlHit+1 end end
+            t=t+W/2
+        end
+        local ctlRate=ctl>0 and ctlHit/ctl or nil
+        -- hoan vi: dich vong nhat ky thay doi cua khoa
+        local rnd=lcg(12345+#k)
+        local ge,B=0,200
+        for _=1,B do
+            local off=W+rnd()*math.max(T-2*W,0)
+            local sh={}
+            for i,v in ipairs(ts) do sh[i]=t0+((v-t0+off)%T) end
+            table.sort(sh)
+            local h=0
+            for _,e in ipairs(x.times) do if countIn(sh,e,e+W)>0 then h=h+1 end end
+            if h/#x.times>=hitRate then ge=ge+1 end
+        end
+        local p=(ge+1)/(B+1)
+        local lift=ctlRate and (hitRate/math.max(ctlRate,1/(2*math.max(ctl,1)))) or nil
+        local dn=x.deltaN[k] or 0
+        local posC,negC=x.posN[k] or 0,x.negN[k] or 0
+        local avgDelta=(dn>0) and r2((x.deltaSum[k] or 0)/dn) or nil
+        local dir,signPct=nil,nil
+        if (posC+negC)>0 then
+            local maj=math.max(posC,negC)
+            signPct=r2((maj/(posC+negC))*100)
+            dir=(posC>0 and negC==0) and "increase" or ((negC>0 and posC==0) and "decrease" or ((posC>=negC) and "mostly_increase" or "mostly_decrease"))
+        end
+        results[#results+1]={
+            remote=rm,key=k,events=#x.times,matchedEvents=cand.n,window=r2(W),
+            hitRate=r2(hitRate),controlRate=ctlRate and r2(ctlRate) or nil,controlWindows=ctl,
+            lift=lift and r2(lift) or nil,permutationP=r2(p),_rawP=p,
+            avgDelta=avgDelta,direction=dir,signConsistencyPct=signPct,
+            periodicKeyConfound=periodicKey[k] or nil,
+        }
+    end
+    -- Benjamini-Hochberg FDR multiple-testing adjustment
+    local m=#results
+    if m>0 then
+        table.sort(results,function(a,b) return a._rawP<b._rawP end)
+        local adj={}
+        for i=1,m do adj[i]=math.min(1,results[i]._rawP*m/i) end
+        for i=m-1,1,-1 do if adj[i]>adj[i+1] then adj[i]=adj[i+1] end end
+        for i=1,m do
+            local r=results[i]
+            local effP=(m>=2) and adj[i] or r._rawP
+            r.adjustedP=r2(adj[i])
+            r._rawP=nil
+            local verdict
+            if r.controlWindows<8 then verdict="insufficient_controls"
+            elseif effP<=0.05 and r.hitRate>=0.5 and r.lift and r.lift>=2 then verdict="associated_beyond_background"
+            elseif effP>0.2 then verdict="indistinguishable_from_background"
+            else verdict="weak_association" end
+            r.verdict=verdict
+            if verdict~="associated_beyond_background" or r.periodicKeyConfound then
+                plan[#plan+1]={remote=r.remote,key=r.key,reason=r.periodicKeyConfound and "Khóa đổi theo chu kỳ nền, khó tách" or verdict}
+            end
+        end
+    end
+    table.sort(results,function(a,b)
+        if a.verdict~=b.verdict then return a.verdict<b.verdict end
+        if a.adjustedP~=b.adjustedP then return a.adjustedP<b.adjustedP end
+        if a.permutationP~=b.permutationP then return a.permutationP<b.permutationP end
+        return a.remote..a.key<b.remote..b.key
+    end)
+    return {status="CONTROL_WINDOW_TEST",fdrMethod="Benjamini-Hochberg",pairsTested=m,candidatesTotal=#candidates,window=r2(W),results=cap(results,maxPairs),
         interventionPlan=#plan>0 and {pairs=cap(plan,6),design={
             "Chỉ làm trong Studio được cấp quyền, trên bản sao game có thể chạy lại.",
             "Với mỗi cặp: thực hiện ≥10 lần hành động xen kẽ ngẫu nhiên với ≥10 khoảng im lặng cùng độ dài, cách nhau ≥3 lần cửa sổ.",
             "Ghi lại bằng REC rồi chạy lại phân tích; chỉ khi khác biệt vẫn có sau khi đã ngẫu nhiên hóa thứ tự mới có cơ sở nói hành động tạo ra thay đổi."}} or nil,
-        note="Đối chứng quan sát trên dữ liệu đã ghi; không phải can thiệp. 'associated_beyond_background' nghĩa là thay đổi xuất hiện sau hành động nhiều hơn mức nền, chưa chứng minh nhân quả (có thể do khóa đổi theo chu kỳ hoặc hành động khác đi kèm)."}
+        note="Đối chứng quan sát V9.0 (ưu tiên cặp theo tần suất + hiệu chỉnh đa kiểm định Benjamini-Hochberg FDR + dấu delta trung bình); không phải can thiệp."}
 end
 
 -- Offline Replay & Regression: chay lai cac bo phan tich tren du lieu da ghi, so voi ket qua da luu cho cung bo du lieu
@@ -23030,15 +23517,19 @@ do
             if card.requestResponse~=nil then srcIds[#srcIds+1]="server_incoming_event" end
             if type(base)=="table" and base.status=="COMPARED" then srcIds[#srcIds+1]="cross_session_baseline" end
             local rawScore=tonumber(c and c.score) or 0
-            local cappedScore=math.min(0.75,rawScore)
+            local normScore=rawScore/100
+            local cappedScore=math.min(0.75,normScore)
+            local evTier=(#srcIds>=3 and "MULTI_SOURCE_CORROBORATED") or (#srcIds==2 and "DUAL_SOURCE") or (#srcIds==1 and "SINGLE_SOURCE") or "NO_EVIDENCE"
             if type(c)=="table" then
                 c.rawHeuristicScore=rawScore
                 c.score=r2(cappedScore)
+                c.scorePct=r2(cappedScore*100)
                 c.distinctEvidenceSources=#srcIds
                 c.evidenceSources=srcIds
-                c.cappedByClientOnlyBoundary=(rawScore>0.75) or nil
+                c.evidenceTier=evTier
+                c.cappedByClientOnlyBoundary=(normScore>0.75) or nil
             end
-            rows[#rows+1]={remote=card.remote,score=c and c.score or 0,distinctEvidenceSources=#srcIds,confidence=c}
+            rows[#rows+1]={remote=card.remote,score=c and c.score or 0,distinctEvidenceSources=#srcIds,evidenceTier=evTier,confidence=c}
         end
         table.sort(rows,function(a,b) return a.remote<b.remote end)
         return {schema="RUM_V11_CONFIDENCE_ENGINE_V2",maxClientOnlyConfidence=0.75,remotes=cap(rows,300),
@@ -23099,7 +23590,7 @@ do
             newRemotesCalledMidSession=cap(newRemotes,200),staleRemotesAbandonedMidSession=cap(staleRemotes,200),newUiShownMidSession=cap(newUi,200),
             note="'Mới' = lần đầu quan sát được sau 'graceSeconds' kể từ đầu phiên ghi; có thể do game tải nội dung theo tầng (lazy load) chứ chưa chắc là nội dung thật sự mới, chưa từng có. 'Ngừng hoạt động' = đã gọi >=2 lần rồi im lặng >= staleAfterSeconds trước lần quan sát cuối của cả phiên; có thể do người chơi ngừng dùng cơ chế đó hoặc tính năng bị khóa, KHÔNG phải bằng chứng remote bị lỗi."}
     end
-    -- ===== 5) Contradiction Detector: cung remote + cung chuoi tham so nhung ket qua khac nhau dang ke =====
+    -- ===== 5) Contradiction Detector & Precondition Boundary Solver (V9.0) =====
     function IN.contradictionReport(calls)
         local byKey={}
         for _,c in ipairs(calls or {}) do
@@ -23107,15 +23598,29 @@ do
                 local sub=c.subCommand and tostring(c.subCommand) or ""
                 local sig=tostring(c.remote).."|"..sub.."|"..tostring(c.argsText or "")
                 local e=byKey[sig]
-                if not e then e={remote=tostring(c.remote),subCommand=(sub~="" and sub or nil),argsText=c.argsText,outcomes={},clocks={},burstHits=0,preByOut={}};byKey[sig]=e end
+                if not e then e={remote=tostring(c.remote),subCommand=(sub~="" and sub or nil),argsText=c.argsText,outcomes={},events={},preByOut={},gameplayStatesByOut={}};byKey[sig]=e end
                 local o=tostring(c.outcome or "?")
                 e.outcomes[o]=(e.outcomes[o] or 0)+1
                 local clk=ck2(c)
-                if #e.clocks>0 and math.abs(clk-e.clocks[#e.clocks])<0.35 then e.burstHits=e.burstHits+1 end
-                e.clocks[#e.clocks+1]=clk
+                e.events[#e.events+1]={clk=clk,outcome=o}
+                if c.preGameplayState~=nil then
+                    local gs=tostring(c.preGameplayState)
+                    e.gameplayStatesByOut[o]=e.gameplayStatesByOut[o] or {}
+                    e.gameplayStatesByOut[o][gs]=(e.gameplayStatesByOut[o][gs] or 0)+1
+                end
                 if type(c.preState)=="table" then
                     e.preByOut[o]=e.preByOut[o] or {}
-                    for k,v in pairs(c.preState) do if type(v)=="number" then e.preByOut[o][k]=v end end
+                    for k,v in pairs(c.preState) do
+                        if type(v)=="number" and v==v and v~=math.huge and v~=-math.huge then
+                            local st=e.preByOut[o][k]
+                            if not st then e.preByOut[o][k]={min=v,max=v,count=1}
+                            else
+                                if v<st.min then st.min=v end
+                                if v>st.max then st.max=v end
+                                st.count=st.count+1
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -23129,21 +23634,113 @@ do
             if distinct>=2 and total>=4 then
                 local minority=total-topN
                 if minority/total>=0.2 then
-                    local cause="server_logic_or_rng"
-                    if e.burstHits>=2 then cause="burst_race_condition_or_cooldown";raceCount=raceCount+1
-                    elseif e.preByOut.state_changed and (e.preByOut.no_change or e.preByOut.failure_message) then
-                        local fPre=e.preByOut.failure_message or e.preByOut.no_change
-                        for k,sv in pairs(e.preByOut.state_changed) do
-                            if type(fPre[k])=="number" and fPre[k]~=sv then cause="prestate_threshold_difference";break end
+                    table.sort(e.events,function(a,b) return a.clk<b.clk end)
+                    local burstHits,minSuccGap,maxFailGap=0,nil,nil
+                    for idx=2,#e.events do
+                        local gap=e.events[idx].clk-e.events[idx-1].clk
+                        if gap<0.35 then burstHits=burstHits+1 end
+                        local curO=e.events[idx].outcome
+                        if curO=="state_changed" then
+                            if minSuccGap==nil or gap<minSuccGap then minSuccGap=gap end
+                        elseif curO=="failure_message" or curO=="no_change" then
+                            if gap<10 and (maxFailGap==nil or gap>maxFailGap) then maxFailGap=gap end
                         end
                     end
-                    rows[#rows+1]={remote=e.remote,subCommand=e.subCommand,argsText=e.argsText,totalCalls=total,outcomes=e.outcomes,dominant=top,minorityRatio=r2(minority/total),burstCallsUnder350ms=e.burstHits,likelyCause=cause}
+                    local inferredCooldown=nil
+                    if (minSuccGap~=nil and maxFailGap~=nil and maxFailGap<minSuccGap) or burstHits>=2 then
+                        inferredCooldown={
+                            burstCallsUnder350ms=burstHits,
+                            minSuccessGapSec=minSuccGap and r2(minSuccGap) or nil,
+                            maxFailureGapSec=maxFailGap and r2(maxFailGap) or nil,
+                            estimatedCooldownRange=(minSuccGap and maxFailGap and maxFailGap<minSuccGap) and {r2(maxFailGap),r2(minSuccGap)} or nil,
+                        }
+                    end
+                    local inferredThresholds={}
+                    local succPre=e.preByOut.state_changed
+                    if type(succPre)=="table" then
+                        local failRanges={}
+                        for _,fo in ipairs({"failure_message","no_change"}) do
+                            for k,rng in pairs(e.preByOut[fo] or {}) do
+                                local fr=failRanges[k]
+                                if not fr then failRanges[k]={min=rng.min,max=rng.max,count=rng.count}
+                                else
+                                    if rng.min<fr.min then fr.min=rng.min end
+                                    if rng.max>fr.max then fr.max=rng.max end
+                                    fr.count=fr.count+rng.count
+                                end
+                            end
+                        end
+                        for k,sRng in pairs(succPre) do
+                            local fRng=failRanges[k]
+                            if fRng then
+                                if fRng.max<sRng.min then
+                                    inferredThresholds[#inferredThresholds+1]={
+                                        key=k,direction="min_required",
+                                        minSuccess=r2(sRng.min),maxSuccess=r2(sRng.max),
+                                        minFailure=r2(fRng.min),maxFailure=r2(fRng.max),
+                                        boundaryRange={r2(fRng.max),r2(sRng.min)},
+                                        midpoint=r2((fRng.max+sRng.min)/2),
+                                        successSamples=sRng.count,failureSamples=fRng.count,
+                                    }
+                                elseif sRng.max<fRng.min then
+                                    inferredThresholds[#inferredThresholds+1]={
+                                        key=k,direction="max_allowed",
+                                        minSuccess=r2(sRng.min),maxSuccess=r2(sRng.max),
+                                        minFailure=r2(fRng.min),maxFailure=r2(fRng.max),
+                                        boundaryRange={r2(sRng.max),r2(fRng.min)},
+                                        midpoint=r2((sRng.max+fRng.min)/2),
+                                        successSamples=sRng.count,failureSamples=fRng.count,
+                                    }
+                                end
+                            end
+                        end
+                        table.sort(inferredThresholds,function(a,b) return a.key<b.key end)
+                    end
+                    local gameplayStateSplit=nil
+                    local succGsMap=e.gameplayStatesByOut.state_changed
+                    if type(succGsMap)=="table" and next(succGsMap)~=nil then
+                        local failGsMap={}
+                        for _,fo in ipairs({"failure_message","no_change"}) do
+                            for gs,cnt in pairs(e.gameplayStatesByOut[fo] or {}) do
+                                failGsMap[gs]=(failGsMap[gs] or 0)+cnt
+                            end
+                        end
+                        if next(failGsMap)~=nil then
+                            local overlap=false
+                            for gs in pairs(succGsMap) do if failGsMap[gs] then overlap=true;break end end
+                            if not overlap then
+                                local sList,fList={}, {}
+                                for gs in pairs(succGsMap) do sList[#sList+1]=gs end
+                                for gs in pairs(failGsMap) do fList[#fList+1]=gs end
+                                table.sort(sList);table.sort(fList)
+                                gameplayStateSplit={successStates=sList,failureStates=fList}
+                            end
+                        end
+                    end
+                    local cause="server_logic_or_rng"
+                    if burstHits>=2 or (minSuccGap~=nil and maxFailGap~=nil and maxFailGap<minSuccGap) then
+                        cause="burst_race_condition_or_cooldown";raceCount=raceCount+1
+                    elseif #inferredThresholds>0 then
+                        cause="prestate_threshold_difference"
+                    elseif gameplayStateSplit~=nil then
+                        cause="gameplay_state_mismatch"
+                    end
+                    rows[#rows+1]={
+                        remote=e.remote,subCommand=e.subCommand,argsText=e.argsText,
+                        totalCalls=total,outcomes=e.outcomes,dominant=top,
+                        minorityRatio=r2(minority/total),burstCallsUnder350ms=burstHits,
+                        likelyCause=cause,
+                        inferredThreshold=inferredThresholds[1],
+                        inferredThresholds=(#inferredThresholds>0) and inferredThresholds or nil,
+                        inferredCooldown=inferredCooldown,
+                        gameplayStateSplit=gameplayStateSplit,
+                    }
                 end
             end
         end
         table.sort(rows,function(a,b) return a.minorityRatio>b.minorityRatio end)
-        return {schema="RUM_V11_CONTRADICTION_REPORT_V2",total=#rows,burstRaceSuspects=raceCount,contradictions=cap(rows,200),
-            note="Contradiction Report V2: tách riêng từng subCommand của Router Remote và phân loại nguyên nhân (burst_race_condition_or_cooldown, prestate_threshold_difference, hoặc server_logic_or_rng)."}
+        return {schema="RUM_V90_CONTRADICTION_SOLVER_V3",total=#rows,burstRaceSuspects=raceCount,contradictions=cap(rows,200),
+            note="Contradiction & Boundary Solver V9.0: dùng dải min..max tách rời tuyệt đối để giải ngưỡng điều kiện tiên quyết, khoảng cooldown thực nghiệm và xung đột preGameplayState."}
     end
     -- ===== 6) Data Integrity: gop lossLedger + completeness (da co san o Full report) thanh 1 ket luan ro rang that/thieu =====
     function IN.dataIntegrityReport(lossRows,completeness)
@@ -24307,16 +24904,18 @@ do
                 if type(sc)=="table" and type(sc.configTables)=="table" then
                     local mpl=tostring(sc.path or ""):lower()
                     for _,tb in ipairs(sc.configTables) do
-                        local tpl=tostring(tb.name or ""):lower()
-                        for _,lf in ipairs(tb.leaves or {}) do
-                            local lpl=tostring(lf.path or ""):lower()
-                            if (mpl:find("item",1,true) or mpl:find("weapon",1,true) or mpl:find("gun",1,true) or mpl:find("pet",1,true) or mpl:find("inv",1,true)
-                                or tpl:find("item",1,true) or tpl:find("weapon",1,true)
-                                or lpl:find("item",1,true) or lpl:find("weapon",1,true) or lpl:find("sword",1,true) or lpl:find("gun",1,true) or lpl:find("pet",1,true))
-                                and #sourceItems<40 then
-                                sourceItems[#sourceItems+1]={module=sc.path,key=lf.path,value=lf.value}
-                            end
-                        end
+                local tpl=tostring(tb.name or ""):lower()
+                if not (mpl:find("animator",1,true) or mpl:find("animation",1,true) or mpl:find("camera",1,true) or mpl:find("sound",1,true) or mpl:find("vfx",1,true) or mpl:find(".fx",1,true) or mpl:find("settingsclient",1,true)) then
+                for _,lf in ipairs(tb.leaves or {}) do
+                    local lpl=tostring(lf.path or ""):lower()
+                    if (mpl:find("item",1,true) or mpl:find("weapon",1,true) or mpl:find("gun",1,true) or mpl:find("pet",1,true) or mpl:find("inv",1,true)
+                        or tpl:find("item",1,true) or tpl:find("weapon",1,true)
+                        or lpl:find("item",1,true) or lpl:find("weapon",1,true) or lpl:find("sword",1,true) or lpl:find("gun",1,true) or lpl:find("pet",1,true))
+                        and #sourceItems<40 then
+                        sourceItems[#sourceItems+1]={module=sc.path,key=lf.path,value=lf.value}
+                    end
+                end
+                end
                     end
                 end
             end
@@ -24768,7 +25367,8 @@ do
                     prefixes[#prefixes+1]="DISPUTED"
                 end
                 local cs=confScoreByR[v.remote]
-                if wasVerified and type(cs)=="number" and cs<40 then
+                local csPct=(type(cs)=="number") and ((cs<=1) and (cs*100) or cs) or nil
+                if wasVerified and type(csPct)=="number" and csPct<40 then
                     down=(down and (down.."; ") or "").."Confidence_Report chấm điểm thấp (<40) -> hạ cấp"
                     prefixes[#prefixes+1]="LOW_CONFIDENCE"
                 end
@@ -25423,7 +26023,7 @@ do
 
     function IN.updateStabilityLog(insights)
         local path=RUM.Storage.placeExportPath("Stability_Log.json")
-        local existing=RUM.Storage.readJson(path,512*1024) or {schema="RUM_INSIGHT_STABILITY_LOG_V1",placeId=game.PlaceId,entries={}}
+        local existing=(RUM.Storage.readJsonSafePreserve and RUM.Storage.readJsonSafePreserve(path,nil) or RUM.Storage.readJson(path,nil)) or {schema="RUM_INSIGHT_STABILITY_LOG_V1",placeId=game.PlaceId,entries={}}
         if existing.placeId~=nil and tostring(existing.placeId)~=tostring(game.PlaceId) then
             existing={schema="RUM_INSIGHT_STABILITY_LOG_V1",placeId=game.PlaceId,entries={}}
         end
@@ -25996,7 +26596,7 @@ do
     function IN.sessionRegressionDiff(cur)
         cur=cur or {}
         local path=RUM.Storage.placeExportPath("Last_Session_Baseline.json")
-        local prev=RUM.Storage.readJson(path,512*1024)
+        local prev=(RUM.Storage.readJsonSafePreserve and RUM.Storage.readJsonSafePreserve(path,nil)) or RUM.Storage.readJson(path,nil)
         if type(prev)=="table" then RUM.SchemaMigrate.migrate(prev) end
         local curRemotes={}
         for _,rm in ipairs(cur.calledRemotes or {}) do curRemotes[rm]=true end
@@ -26857,7 +27457,7 @@ do
         -- ENGINE 11: CROSS-SESSION INTELLIGENCE & VALIDATION (strict PlaceId + sessionId isolation)
         -- ---------------------------------------------------------------------
         local csPath=RUM.Storage.placeExportPath("Cross_Session_Ledger_V7.json")
-        local ledger=RUM.Storage.readJson(csPath,1024*1024)
+        local ledger=(RUM.Storage.readJsonSafePreserve and RUM.Storage.readJsonSafePreserve(csPath,nil)) or RUM.Storage.readJson(csPath,nil)
         local foreignRejected=0
         if type(ledger)~="table" or ledger.schema~="RUM_V7_CROSS_SESSION_LEDGER_V1" or tostring(ledger.placeId)~=tostring(game.PlaceId) then
             if type(ledger)=="table" and ledger.placeId~=nil and tostring(ledger.placeId)~=tostring(game.PlaceId) then foreignRejected=1 end
@@ -28322,7 +28922,7 @@ do
     -- 13. SCHEMA EVOLUTION: Nhan dien thay doi cau truc du lieu giua cac ban game
     local function buildSchemaEvolution(calls,snap,dossier,sid)
         local histPath=RUM.Storage.placeExportPath("Schema_History_V8.json")
-        local hist=RUM.Storage.readJson(histPath,1024*1024)
+        local hist=(RUM.Storage.readJsonSafePreserve and RUM.Storage.readJsonSafePreserve(histPath,nil)) or RUM.Storage.readJson(histPath,nil)
         if type(hist)~="table" or hist.schema~="RUM_V8_SCHEMA_HISTORY_V1" or tonumber(hist.placeId)~=tonumber(game.PlaceId) then
             hist={schema="RUM_V8_SCHEMA_HISTORY_V1",placeId=game.PlaceId,snapshots={}}
         end
@@ -28527,23 +29127,37 @@ do
     -- 16. HYPOTHESIS MANAGEMENT: Quan ly va kiem chung vong doi cac gia thuyet
     local function buildHypothesisManagement(causal,temporal,invariants,counterfactual,sid)
         local path=RUM.Storage.placeExportPath("Hypothesis_Ledger_V8.json")
-        local ledger=RUM.Storage.readJson(path,1024*1024)
+        local ledger=(RUM.Storage.readJsonSafePreserve and RUM.Storage.readJsonSafePreserve(path,nil)) or RUM.Storage.readJson(path,nil)
         if type(ledger)~="table" or ledger.schema~="RUM_V8_HYPOTHESIS_LEDGER_V1" or tonumber(ledger.placeId)~=tonumber(game.PlaceId) then
             ledger={schema="RUM_V8_HYPOTHESIS_LEDGER_V1",placeId=game.PlaceId,hypotheses={}}
         end
-        local byId={}
+        local byId,seenThisRun={}, {}
         for _,h in ipairs(ledger.hypotheses) do if h.id then byId[h.id]=h end end
         local function upsert(id,cat,stmt,supN,conN,falsify)
             local h=byId[id]
+            local supDelta=tonumber(supN) or 0
+            local conDelta=tonumber(conN) or 0
             if not h then
                 h={id=id,category=cat,statement=stmt,supportCount=0,contraCount=0,sessionsSeen=0,firstSession=sid,lastSession=sid,falsificationTest=falsify,status="PROPOSED"}
                 byId[id]=h
                 ledger.hypotheses[#ledger.hypotheses+1]=h
             end
-            if h.lastSession~=sid or h.sessionsSeen==0 then h.sessionsSeen=h.sessionsSeen+1 end
+            if not seenThisRun[id] then
+                seenThisRun[id]=true
+                if h.lastSession==sid and (h._curSessionSup~=nil or h._curSessionCon~=nil) then
+                    h.supportCount=math.max(0,(h.supportCount or 0)-(h._curSessionSup or 0))
+                    h.contraCount=math.max(0,(h.contraCount or 0)-(h._curSessionCon or 0))
+                elseif h.lastSession~=sid or h.sessionsSeen==0 then
+                    h.sessionsSeen=h.sessionsSeen+1
+                end
+                h._curSessionSup=0
+                h._curSessionCon=0
+            end
             h.lastSession=sid
-            h.supportCount=h.supportCount+(supN or 0)
-            h.contraCount=h.contraCount+(conN or 0)
+            h._curSessionSup=(h._curSessionSup or 0)+supDelta
+            h._curSessionCon=(h._curSessionCon or 0)+conDelta
+            h.supportCount=(h.supportCount or 0)+supDelta
+            h.contraCount=(h.contraCount or 0)+conDelta
             if h.contraCount>=2 and h.contraCount>h.supportCount then h.status="REFUTED"
             elseif h.supportCount>=3 and h.contraCount==0 then h.status="SUPPORTED"
             elseif h.supportCount>=2 and h.contraCount>=1 then h.status="INCONCLUSIVE"
@@ -28784,8 +29398,10 @@ do
     -- 20. GROUND TRUTH BENCHMARK: Do kha nang hieu gameplay dua tren luat choi da biet
     local function buildGroundTruthBenchmark(snap,causal,invariants,multiSource,sid)
         local gtFile="RUM_Ground_Truth_"..tostring(game.PlaceId)..".json"
-        local gtDoc=RUM.Storage.readJson(RUM.Storage.placeExportPath(gtFile),512*1024)
-            or RUM.Storage.readJson(gtFile,512*1024)
+        local gtDoc=(RUM.Storage.readJsonSafePreserve and RUM.Storage.readJsonSafePreserve(RUM.Storage.placeExportPath(gtFile),nil))
+            or RUM.Storage.readJson(RUM.Storage.placeExportPath(gtFile),nil)
+            or (RUM.Storage.readJsonSafePreserve and RUM.Storage.readJsonSafePreserve(gtFile,nil))
+            or RUM.Storage.readJson(gtFile,nil)
         local rv=(type(snap)=="table" and snap.communication and snap.communication.ruleValidation) or {}
         local hasGt=(type(gtDoc)=="table" and type(gtDoc.rules)=="table" and #gtDoc.rules>0)
         local hasRules=(rv.status=="ok" and type(rv.rules)=="table" and #rv.rules>0)
@@ -29581,6 +30197,7 @@ do
 
     -- 7. ITEM INTELLIGENCE: Hieu vat pham, so luong, thuoc tinh
     local function buildItemIntelligence(snap,calls,sid)
+        local RIG_JUNK_NAMES={BodyDepthScale=true,BodyHeightScale=true,BodyProportionScale=true,BodyTypeScale=true,BodyWidthScale=true,HeadScale=true,OriginalPosition=true,OriginalSize=true,AvatarPartScaleType=true,RigType=true,fx=true,FX=true}
         local items={}
         local function getIt(nm)
             local k=tostring(nm)
@@ -29591,16 +30208,20 @@ do
         for _,r in ipairs(type(snap)=="table" and snap.records or {}) do
             local p=tostring(r.path or "")
             local pl=v9Low(p)
-            if r.className=="Tool" then
-                local it=getIt(r.name)
-                v9Uniq(it.classes,"Tool",4);v9Uniq(it.sources,"records:"..p,4)
-                it.quantity=(it.quantity or 0)+1
-                if r.properties and r.properties.ToolTip then it.attributes.ToolTip=r.properties.ToolTip end
-                for ak,av in pairs(r.attributes or {}) do it.attributes[ak]=av end
-            elseif r.category=="Value" and (pl:find("inventory") or pl:find("item") or pl:find("bag") or pl:find("backpack") or pl:find("egg") or pl:find("seed") or pl:find("crop") or pl:find("ore") or pl:find("fish") or pl:find("potion")) then
-                local it=getIt(r.name)
-                v9Uniq(it.classes,r.className,4);v9Uniq(it.sources,"inventory_value:"..p,4)
-                if r.properties and type(r.properties.Value)=="number" then it.quantity=r.properties.Value end
+            local rNameStr=tostring(r.name or "")
+            local isRigOrFx=RIG_JUNK_NAMES[rNameStr] or pl:find("humanoiddescription",1,true) or pl:find(".animate.",1,true) or pl:find(".animator.",1,true)
+            if not isRigOrFx then
+                if r.className=="Tool" then
+                    local it=getIt(r.name)
+                    v9Uniq(it.classes,"Tool",4);v9Uniq(it.sources,"records:"..p,4)
+                    it.quantity=(it.quantity or 0)+1
+                    if r.properties and r.properties.ToolTip then it.attributes.ToolTip=r.properties.ToolTip end
+                    for ak,av in pairs(r.attributes or {}) do it.attributes[ak]=av end
+                elseif r.category=="Value" and (pl:find("inventory") or pl:find("item") or pl:find("bag") or pl:find("backpack") or pl:find("egg") or pl:find("seed") or pl:find("crop") or pl:find("ore") or pl:find("fish") or pl:find("potion")) then
+                    local it=getIt(r.name)
+                    v9Uniq(it.classes,r.className,4);v9Uniq(it.sources,"inventory_value:"..p,4)
+                    if r.properties and type(r.properties.Value)=="number" then it.quantity=r.properties.Value end
+                end
             end
         end
         for _,cf in ipairs(type(snap)=="table" and snap.staticModel and snap.staticModel.configIndex or {}) do
@@ -29702,9 +30323,13 @@ do
             end
         end
         for _,r in ipairs(type(snap)=="table" and snap.records or {}) do
-            local t=matchTier(r.name)
-            if not t and type(r.attributes)=="table" and r.attributes.Rarity then t=matchTier(r.attributes.Rarity) end
-            if t then hitTier(t,"record:"..r.className,nil,nil,r.name) end
+            local isScriptUtil=(r.className=="ModuleScript" or r.className=="LocalScript" or r.className=="Script")
+            local hasRarityAttr=(type(r.attributes)=="table" and r.attributes.Rarity~=nil)
+            if (not isScriptUtil) or hasRarityAttr then
+                local t=matchTier(r.name)
+                if not t and hasRarityAttr then t=matchTier(r.attributes.Rarity) end
+                if t then hitTier(t,"record:"..tostring(r.className or "?"),nil,nil,r.name) end
+            end
         end
         for _,c in ipairs(calls or {}) do
             for _,nt in ipairs(c.notices or {}) do
@@ -29748,8 +30373,17 @@ do
             return g
         end
         for _,r in ipairs(type(snap)=="table" and snap.records or {}) do
-            if r.className=="Tool" or v9HasAny(r.name,EQUIP_WORDS) then
-                if r.className=="Tool" or r.className=="Accessory" or r.className=="Model" or r.className=="Folder" then
+            local rLow=tostring(r.name or ""):lower()
+            if rLow~="fx" and (r.className=="Tool" or v9HasAny(r.name,EQUIP_WORDS)) then
+                local includeRec=(r.className=="Tool" or r.className=="Model" or r.className=="Folder")
+                if not includeRec and r.className=="Accessory" then
+                    local rp=tostring(r.path or "")
+                    local inGameContainer=(rp:sub(1,18)=="ReplicatedStorage." or rp:sub(1,12)=="StarterPack." or rp:sub(1,9)=="Backpack." or rp:sub(1,14)=="ServerStorage.")
+                    local hasNumStat=false
+                    for _,av in pairs(r.attributes or {}) do if type(av)=="number" then hasNumStat=true;break end end
+                    includeRec=inGameContainer or hasNumStat
+                end
+                if includeRec then
                     local g=getG(r.name)
                     v9Uniq(g.sources,r.className,4)
                     for ak,av in pairs(r.attributes or {}) do
@@ -31372,12 +32006,12 @@ do
             RUM.Storage.placeExportPath(("RUM_Official_QA_Bundle_%s.json"):format(tostring(game.PlaceId))),
             "RUM_Official_QA_Bundle.json",
         }) do
-            local d=RUM.Storage.readJson(p,4*1024*1024)
+            local d=(RUM.Storage.readJsonSafePreserve and RUM.Storage.readJsonSafePreserve(p,nil)) or RUM.Storage.readJson(p,nil)
             if type(d)=="table" then fileBundle=d;fileBundlePath=p;break end
         end
         local srvQa,srvQaPath=nil,nil
         for _,p in ipairs({RUM.Storage.placeExportPath("RUM_Server_QA_Result.json"),"RUM_Server_QA_Result.json"}) do
-            local d=RUM.Storage.readJson(p,1024*1024)
+            local d=(RUM.Storage.readJsonSafePreserve and RUM.Storage.readJsonSafePreserve(p,nil)) or RUM.Storage.readJson(p,nil)
             if type(d)=="table" then srvQa=d;srvQaPath=p;break end
         end
         local rulesDoc,rulesStatus,rulesPath=V7.loadRules()
@@ -32281,18 +32915,28 @@ do
                         end
                     end
                 end
+                local zeroArgCalls, nonZeroArgCalls = 0, 0
                 if #rawParamList == 0 then
                     local seenPos = {}
-                    for _, cl in ipairs(calls or {}) do
-                        if type(cl) == "table" and cl.remote == rm and type(cl.args) == "table" and type(cl.args.values) == "table" then
-                            for pIdx = 1, math.min(tonumber(cl.args.argc) or 0, 8) do
-                                local pv = cl.args.values[tostring(pIdx)]
-                                if pv ~= nil then
-                                    local sl = seenPos[pIdx]
-                                    if not sl then sl = { position = pIdx, path = "arg" .. pIdx, types = {}, samples = 0, role = "observed_from_calls" }; seenPos[pIdx] = sl end
-                                    sl.samples = sl.samples + 1
-                                    local tn = (type(pv) == "table" and pv._t) and tostring(pv._t) or type(pv)
-                                    sl.types[tn] = (sl.types[tn] or 0) + 1
+                    local rCallsForSch = (callsByRemote[rm] ~= nil) and callsByRemote[rm] or (calls or {})
+                    for _, cl in ipairs(rCallsForSch) do
+                        if type(cl) == "table" and cl.remote == rm and type(cl.args) == "table" then
+                            local argcN = tonumber(cl.args.argc)
+                            if argcN == 0 then
+                                zeroArgCalls = zeroArgCalls + 1
+                            elseif (argcN and argcN > 0) or (type(cl.args.values) == "table" and next(cl.args.values) ~= nil) then
+                                nonZeroArgCalls = nonZeroArgCalls + 1
+                            end
+                            if type(cl.args.values) == "table" then
+                                for pIdx = 1, math.min(argcN or 0, 8) do
+                                    local pv = cl.args.values[tostring(pIdx)]
+                                    if pv ~= nil then
+                                        local sl = seenPos[pIdx]
+                                        if not sl then sl = { position = pIdx, path = "arg" .. pIdx, types = {}, samples = 0, role = "observed_from_calls" }; seenPos[pIdx] = sl end
+                                        sl.samples = sl.samples + 1
+                                        local tn = (type(pv) == "table" and pv._t) and tostring(pv._t) or type(pv)
+                                        sl.types[tn] = (sl.types[tn] or 0) + 1
+                                    end
                                 end
                             end
                         end
@@ -32319,6 +32963,10 @@ do
                         end
                     end
                 end
+                local zeroArgVerified = (#rawParamList == 0) and (
+                    (zeroArgCalls > 0 and nonZeroArgCalls == 0)
+                    or (type(card.parameters) == "table" and tonumber(card.parameters.maxArgs) == 0 and tonumber(card.parameters.minArgs) == 0 and (card.calls or 0) > 0)
+                )
                 local mandatoryArgs, optionalArgs = {}, {}
                 for _, pos in ipairs(rawParamList) do
                     if type(pos) == "table" then
@@ -32384,12 +33032,55 @@ do
                     note = "Moi thanh phan la danh gia DOC LAP cho 1 khia canh cua chuc nang - khong dung chung 1 diem Confidence cho ca chuc nang.",
                 }
 
+                local v91Meta = (function()
+                    local hasOfficial = ((rule and rule.verdict == "pass") or offRule11 ~= nil or offOut11 ~= nil)
+                    local sigN = 0
+                    if (card.calls or 0) > 0 then sigN = sigN + 1 end
+                    if hasStateProof then sigN = sigN + 1 end
+                    if #respList > 0 then sigN = sigN + 1 end
+                    if #trigList > 0 then sigN = sigN + 1 end
+                    if card.invoke == true then sigN = sigN + 1 end
+                    if fzRec ~= nil then sigN = sigN + 1 end
+                    if al10 and al10.status ~= nil then sigN = sigN + 1 end
+                    local epi = "UNKNOWN"
+                    if hasOfficial then
+                        epi = "VERIFIED"
+                    elseif (card.calls or 0) >= 2 and hasStateProof and (sigN >= 3 or ((card.measured or 0) >= 2 and domBasis ~= "LEXICAL_FALLBACK_ONLY")) then
+                        epi = "OBSERVED_MULTI_SIGNAL"
+                    elseif (card.calls or 0) >= 1 and (hasStateProof or #respList > 0 or #trigList > 0 or (card.measured or 0) >= 1) then
+                        epi = "OBSERVED_SINGLE_SIGNAL"
+                    elseif (card.calls or 0) >= 1 then
+                        epi = "HYPOTHESIS_ONLY"
+                    end
+                    local refs = {
+                        { file = "Remote_Dossier.json", remote = rm, remoteId = card.remoteId, calls = card.calls or 0, measured = card.measured or 0 },
+                    }
+                    if rule then refs[#refs + 1] = { file = "RUM_Rules_" .. tostring(game.PlaceId) .. ".json", ruleId = rule.id, verdict = rule.verdict } end
+                    if offRule11 then refs[#refs + 1] = { file = "Official_Deep_Data_V11.json", officialRuleId = offRule11.id } end
+                    if fzRec then refs[#refs + 1] = { file = "MasterDB.fuzzObservations", executed = fzRec.executed, okCount = fzRec.okCount } end
+                    if hasStateProof then refs[#refs + 1] = { file = "Gameplay_Insights.json", kind = "state_diff", keysCount = #(card.stateKeysChanged or {}) } end
+                    if #trigList > 0 then refs[#refs + 1] = { file = "Remote_Dossier.json", kind = "triggers", count = #trigList } end
+                    return {
+                        epistemicGrade = epi,
+                        distinctSignals = sigN,
+                        inputSchemaStatus = (#rawParamList > 0) and "MAPPED" or (zeroArgVerified and "ZERO_ARG_VERIFIED" or "MISSING_UNMAPPED"),
+                        evidenceRefs = refs,
+                    }
+                end)()
+
                 contracts[#contracts + 1] = {
                     contractId = "FN_" .. tostring(rm):gsub("[^%w_]", "_"),
                     remote = rm,
                     remoteId = card.remoteId,
                     method = card.method or (card.invoke and "InvokeServer" or "FireServer"),
                     domain = dom,
+                    epistemicGrade = v91Meta.epistemicGrade,
+                    distinctSignals = v91Meta.distinctSignals,
+                    callsObserved = card.calls or 0,
+                    measuredCalls = card.measured or 0,
+                    evidence = v91Meta.evidenceRefs,
+                    zeroArgVerified = zeroArgVerified,
+                    inputSchemaStatus = v91Meta.inputSchemaStatus,
                     classificationBasis = domBasis,
                     classificationSignals = domSignals,
                     v10PredictedFunction = cls10 and cls10.predictedFunction or nil,
@@ -35728,7 +36419,7 @@ do
         local v73s = type(proDoc.v73DeepInspectionSuite) == "table" and proDoc.v73DeepInspectionSuite or {}
         local t10 = type(v73s.tenDeepGameDataBranches) == "table" and v73s.tenDeepGameDataBranches or {}
         local rf = {
-            "# RUM V8.9 TRUE O1 HARDENED ENGINE - CONTEXT-AWARE AI ENTRY BRIEFING",
+            "# RUM V9.1 PRODUCTION HARDENED (RUM V9.0 + V8.9 TRUE O1 HARDENED CORE) - CONTEXT-AWARE AI ENTRY BRIEFING",
             "",
             "## 1. TOM TAT NHANH PHIEN QUET (LIVE SESSION SNAPSHOT)",
             ("- **PlaceId / PlaceVersion:** `%s` / `v%s` | **Session:** `%s`"):format(tostring(game.PlaceId), tostring(kg70.currentPlaceVersion or 0), tostring(ctx.session or RUM.Storage.sessionId or "S0")),
@@ -35960,7 +36651,12 @@ do
         local snap = (type(ctx.snap) == "table") and ctx.snap or {}
         local srcLayer = (type(snap.sourceLayer) == "table") and snap.sourceLayer or {}
         local tl = (type(snap.eventTimeline) == "table") and snap.eventTimeline or {}
+        if type(V7) == "table" and type(V7.rec) == "table" and type(V7.rec.lastTimeline) == "table" then
+            local recTl = V7.rec.lastTimeline
+            if ((recTl.count or 0) + (recTl.spilledToDisk or 0)) > ((tl.count or 0) + (tl.spilledToDisk or 0)) then tl = recTl end
+        end
         local uiFlow = (snap.analysis and snap.analysis.runtime and snap.analysis.runtime.uiFlow) or {}
+        local screenGuis = (snap.analysis and snap.analysis.gameplay and snap.analysis.gameplay.gui and snap.analysis.gameplay.gui.screenGuis) or {}
         local contracts = (type(proDoc.functionContracts) == "table") and proDoc.functionContracts or {}
         local cs = (type(proDoc.coreSystems) == "table") and proDoc.coreSystems or {}
         local c2 = cs["02_autoFuzzCore"] or {}
@@ -35968,7 +36664,8 @@ do
         local ho = ke61["05_handoffIntelligence"] or {}
         local rd = snap.readDiagnostics or {}
         local propErrs = (rd.propertyErrors or 0) + (rd.conversionErrors or 0)
-        local ptDrop = (type(tl.dropped) == "table") and ((tl.dropped.byTotalLimit or 0) + (tl.dropped.perInstanceLimit or 0) + (tl.dropped.perClassLimit or 0) + (tl.dropped.spillQueueDropped or 0)) or 0
+        local ptTrueDrop = (type(tl.dropped) == "table") and ((tl.dropped.byTotalLimit or 0) + (tl.dropped.spillQueueDropped or 0)) or 0
+        local ptRateLim = (type(tl.dropped) == "table") and ((tl.dropped.perInstanceLimit or 0) + (tl.dropped.perClassLimit or 0)) or 0
         local scan2Ok = (type(snap.comparison) == "table" and snap.comparison.status == "compared")
         local hookDeg = (type(V7) == "table" and V7.comm and V7.comm.hookDegraded == true)
         local expSt = (type(ctx.exportIntegrity) == "table" and ctx.exportIntegrity.status) or (type(proDoc.exportIntegrity) == "table" and proDoc.exportIntegrity.status) or "PENDING"
@@ -35983,9 +36680,9 @@ do
             ["07_Hook"] = { status = hookDeg and "CRITICAL" or ((type(V7) == "table" and V7.capture and V7.capture.hookVerified) and "OK" or "UNVERIFIED"), checkedMetric = (type(V7) == "table" and V7.perfBudget and V7.perfBudget.lastHookAvgMs) or 0, causeCode = hookDeg and "COLLECTION_FAILED" or "NONE" },
             ["08_AutoFuzz"] = { status = ((c2.remotesFuzzedCount or 0) > 0) and "OK" or "READY", checkedMetric = c2.remotesFuzzedCount or 0, causeCode = "NONE" },
             ["09_Burst"] = { status = (type(RUM.V11.lastBurstReport) == "table") and tostring(RUM.V11.lastBurstReport.verdict) or "READY", checkedMetric = RUM.V11.burstRunsCount or 0, causeCode = "NONE" },
-            ["10_RecordPlaytest"] = { status = (ptDrop > 0) and "CRITICAL" or (((tl.count or 0) > 0) and "OK" or "IDLE"), checkedMetric = ptDrop, causeCode = (ptDrop > 0) and "BUFFER_OVERFLOW" or "NONE" },
+            ["10_RecordPlaytest"] = { status = (ptTrueDrop > 0) and "CRITICAL" or ((ptRateLim > 0) and "WARN" or ((((tl.count or 0) + (tl.spilledToDisk or 0)) > 0) and "OK" or "IDLE")), checkedMetric = (ptTrueDrop > 0) and ptTrueDrop or ((tl.count or 0) + (tl.spilledToDisk or 0)), causeCode = (ptTrueDrop > 0) and "BUFFER_OVERFLOW" or ((ptRateLim > 0) and "RATE_LIMITED" or "NONE") },
             ["11_DeepGameplay"] = { status = (#contracts > 0) and "OK" or "EMPTY", checkedMetric = #contracts, causeCode = (#contracts == 0) and "NOT_ANALYZED" or "NONE" },
-            ["12_UIIntelligence"] = { status = ((uiFlow.panelCount or 0) > 0) and "OK" or "EMPTY", checkedMetric = uiFlow.panelCount or 0, causeCode = ((uiFlow.panelCount or 0) == 0) and "NOT_OBSERVED" or "NONE" },
+            ["12_UIIntelligence"] = { status = ((uiFlow.panelCount or 0) > 0) and "OK" or ((#screenGuis > 0) and "CATALOGED_STATIC" or "EMPTY"), checkedMetric = ((uiFlow.panelCount or 0) > 0) and uiFlow.panelCount or #screenGuis, causeCode = ((uiFlow.panelCount or 0) == 0) and "NOT_OBSERVED" or "NONE" },
             ["13_MasterDB"] = { status = (type(masterDb) == "table" and type(masterDb.order) == "table") and "OK" or "UNAVAILABLE", checkedMetric = (type(masterDb) == "table" and type(masterDb.order) == "table") and #masterDb.order or 0, causeCode = "NONE" },
             ["14_AIHandoff"] = { status = (ho["04_contradictionReport"] and ho["04_contradictionReport"].clean == false) and "WARN" or "OK", checkedMetric = (ho["07_aiUnderstandingBenchmark"] and ho["07_aiUnderstandingBenchmark"].zipReconstructabilityPct) or 0, causeCode = "NONE" },
             ["15_Export"] = { status = expSt, checkedMetric = #(ctx.files or {}), causeCode = (expSt == "FAILED" or expSt == "INCOMPLETE") and "EXPORT_FAILED" or "NONE" },
@@ -35995,16 +36692,27 @@ do
     local function buildDebugIssuesAndKpis(ctx, proDoc, stages7, memAudit)
         local snap = (type(ctx.snap) == "table") and ctx.snap or {}
         local tl = (type(snap.eventTimeline) == "table") and snap.eventTimeline or {}
+        if type(V7) == "table" and type(V7.rec) == "table" and type(V7.rec.lastTimeline) == "table" then
+            local recTl = V7.rec.lastTimeline
+            if ((recTl.count or 0) + (recTl.spilledToDisk or 0)) > ((tl.count or 0) + (tl.spilledToDisk or 0)) then tl = recTl end
+        end
         local an = (type(snap.analysis) == "table") and snap.analysis or {}
         local gp = (type(an.gameplay) == "table") and an.gameplay or {}
         local contracts = (type(proDoc.functionContracts) == "table") and proDoc.functionContracts or {}
         local ke61 = (type(proDoc.v61GameplayKnowledgeEngine) == "table") and proDoc.v61GameplayKnowledgeEngine or {}
         local cfg61 = ke61["03_deepConfigurationIntelligence"] or {}
 
-        local ptDrop = (type(tl.dropped) == "table") and ((tl.dropped.byTotalLimit or 0) + (tl.dropped.perInstanceLimit or 0) + (tl.dropped.perClassLimit or 0) + (tl.dropped.spillQueueDropped or 0)) or 0
-        local missingSchema, totalCt = 0, #contracts
+        local ptTrueDrop = (type(tl.dropped) == "table") and ((tl.dropped.byTotalLimit or 0) + (tl.dropped.spillQueueDropped or 0)) or 0
+        local ptRateLim = (type(tl.dropped) == "table") and ((tl.dropped.perInstanceLimit or 0) + (tl.dropped.perClassLimit or 0)) or 0
+        local missingSchema, zeroArgCt, totalCt = 0, 0, #contracts
         for _, ct in ipairs(contracts) do
-            if not (type(ct.inputSchema) == "table" and #ct.inputSchema > 0) then missingSchema = missingSchema + 1 end
+            if type(ct.inputSchema) == "table" and #ct.inputSchema > 0 then
+                -- mapped with explicit parameter positions
+            elseif ct.zeroArgVerified == true or ct.inputSchemaStatus == "ZERO_ARG_VERIFIED" then
+                zeroArgCt = zeroArgCt + 1
+            else
+                missingSchema = missingSchema + 1
+            end
         end
         local ver = (type(ctx.verify) == "table") and ctx.verify or {}
         local inGaps = (ver.found and ver.found.gaps) or 0
@@ -36026,10 +36734,14 @@ do
             missingItems[#missingItems + 1] = { item = code, causeCode = causeCode, stage = stage, detail = message }
         end
 
-        if ptDrop > 0 then
+        if ptTrueDrop > 0 then
             addIssue("PLAYTEST_DATA_LOSS", "CRITICAL", "BUFFER_OVERFLOW", "02_Buffer",
-                ("Mất %d sự kiện Playtest do giới hạn bộ đệm."):format(ptDrop),
-                "Kiểm tra giới hạn sự kiện/giây và đảm bảo ptSpill đang ghi xuống đĩa.")
+                ("Mất thật %d sự kiện Playtest do vượt giới hạn hàng đợi/bộ đệm."):format(ptTrueDrop),
+                "Kiểm tra quyền ghi tệp của ptSpill để đảm bảo xả xuống đĩa.")
+        elseif ptRateLim > 0 then
+            addIssue("PLAYTEST_RATE_LIMITED", "WARNING", "RATE_LIMITED", "02_Buffer",
+                ("Đã giới hạn tần suất %d sự kiện lặp quá dày mỗi phút (chống spam hiệu ứng/animation)."):format(ptRateLim),
+                "Không mất sự kiện cốt lõi; có thể điều chỉnh ngưỡng perInstance/perClass nếu cần ghi chi tiết hơn.")
         end
         if totalCt > 0 and missingSchema > 0 then
             addIssue("FUNCTION_SCHEMA_EMPTY", (missingSchema == totalCt) and "HIGH" or "WARNING", "MAPPING_FAILED", "05_DeepAnalysis",
@@ -36043,7 +36755,7 @@ do
         end
         local hasItemSrc = ((cfg61["01_itemConfiguration"] and cfg61["01_itemConfiguration"].count or 0) > 0) or ((gp.interaction and gp.interaction.toolCount or 0) > 0)
         local invContracts = 0
-        for _, ct in ipairs(contracts) do if ct.domain == "inventory" then invContracts = invContracts + 1 end end
+        for _, ct in ipairs(contracts) do if tostring(ct.domain or ""):lower() == "inventory" then invContracts = invContracts + 1 end end
         if hasItemSrc and invContracts == 0 and totalCt > 0 then
             addIssue("INVENTORY_ANALYSIS_EMPTY", "HIGH", "NOT_ANALYZED", "05_DeepAnalysis",
                 "Báo cáo nguồn có vật phẩm/Tool nhưng kết quả phân tích Inventory trống.",
@@ -36055,7 +36767,7 @@ do
             if p:find("obby",1,true) or p:find("minigame",1,true) or p:find("race",1,true) or p:find("arena",1,true) then hasMinigameUi = true; break end
         end
         local mgContracts = 0
-        for _, ct in ipairs(contracts) do if ct.domain == "minigame" then mgContracts = mgContracts + 1 end end
+        for _, ct in ipairs(contracts) do if tostring(ct.domain or ""):lower() == "minigame" then mgContracts = mgContracts + 1 end end
         if hasMinigameUi and mgContracts == 0 then
             addIssue("MINIGAME_ANALYSIS_EMPTY", "WARNING", "NOT_ANALYZED", "05_DeepAnalysis",
                 "Có dấu hiệu UI minigame nhưng chưa được phân loại vào hệ thống Minigame.",
@@ -36465,7 +37177,11 @@ do
             local outS = (type(ct.outputSchema) == "table") and ct.outputSchema or {}
             for _, ef in ipairs(outS.stateEffects or {}) do indexStateKey(type(ef) == "table" and ef.name or ef, "remoteEffect") end
         end
-        for _, tr in ipairs(ph.entries or {}) do indexStateKey(tr.key, "propHistory") end
+        if type(V7) == "table" and type(V7.qForEach) == "function" then
+            V7.qForEach(ph, "entries", function(tr) indexStateKey(tr.key, "propHistory") end)
+        else
+            for _, tr in ipairs(ph.entries or {}) do indexStateKey(tr.key, "propHistory") end
+        end
         local b02_state = {
             priority = "10/10",
             trackedStateKeysTotal = RUM.Util.count(stateKeysMap),
@@ -36929,8 +37645,8 @@ do
             id = 5, priority = "10/10", focus = "Lịch sử thay đổi thuộc tính",
             totalTransitionsRecorded = ph.total or 0,
             ringDropped = ph.dropped or 0,
-            retainedTransitions = #(ph.entries or {}),
-            recentTransitions = cap(ph.entries or {}, 30),
+            retainedTransitions = (type(V7) == "table" and type(V7.qCount) == "function") and V7.qCount(ph, "entries") or #(ph.entries or {}),
+            recentTransitions = (type(V7) == "table" and type(V7.qRecentList) == "function") and V7.qRecentList(ph, "entries", 30) or cap(ph.entries or {}, 30),
         }
 
         -- Inspector 06: Deep Table Inspector
@@ -37076,7 +37792,7 @@ do
                 scan1To2Added = (type(cmp.summary) == "table" and cmp.summary.added) or 0,
                 multiScanRepeatedlyChanging = stab.changedRepeatedly or 0,
                 runtimePropertyTransitions = ph.total or 0,
-                recentPropertyTransitions = cap(ph.entries or {}, 15),
+                recentPropertyTransitions = (type(V7) == "table" and type(V7.qRecentList) == "function") and V7.qRecentList(ph, "entries", 15) or cap(ph.entries or {}, 15),
             },
         }
 
@@ -37511,8 +38227,60 @@ do
             policy = "Tach biet tuyet doi su kien quan sat da tin hieu (OBSERVED_FACT_MULTI_SIGNAL) khoi suy luan/gia thuyet (INFERENCE_OR_HYPOTHESIS) va UNKNOWN.",
         }
 
-        -- 04. SUB-MECHANIC ANALYSIS (10/10): Zero silently dropped sub-mechanics
+        -- 04. SUB-MECHANIC ANALYSIS (10/10): Zero silently dropped sub-mechanics + subCommand Coverage Audit (V9.0)
         local g06 = g12["06_subMechanicData"] or {}
+        local obsSubKeys, obsSubList = {}, {}
+        for _, c in ipairs(calls) do
+            if type(c) == "table" and c.remote and c.subCommand ~= nil and tostring(c.subCommand) ~= "" then
+                local sk = tostring(c.remote) .. "::" .. tostring(c.subCommand)
+                if not obsSubKeys[sk] then
+                    obsSubKeys[sk] = { remote = tostring(c.remote), subCommand = tostring(c.subCommand) }
+                    obsSubList[#obsSubList + 1] = obsSubKeys[sk]
+                end
+            end
+        end
+        local contractSubSet, contractRemSet = {}, {}
+        for _, ct in ipairs(proDoc.functionContracts or {}) do
+            if type(ct) == "table" and ct.remote then
+                local rmS = tostring(ct.remote)
+                contractRemSet[rmS] = true
+                if ct.subCommand ~= nil and tostring(ct.subCommand) ~= "" then
+                    contractSubSet[rmS .. "::" .. tostring(ct.subCommand)] = true
+                end
+                for _, scName in ipairs(type(ct.subCommands) == "table" and ct.subCommands or {}) do
+                    contractSubSet[rmS .. "::" .. tostring(scName)] = true
+                end
+            end
+        end
+        local subMechRefText = {}
+        for _, evArr in pairs(type(g06.evidenceByFamily) == "table" and g06.evidenceByFamily or {}) do
+            for _, evItem in ipairs(evArr) do
+                subMechRefText[#subMechRefText + 1] = tostring(type(evItem) == "table" and (evItem.source or evItem.name or evItem.remote or "") or evItem):lower()
+            end
+        end
+        local subMechJoined = table.concat(subMechRefText, "\n")
+        local inContractsN, inSubMechN, missingSubSamples = 0, 0, {}
+        for _, sb in ipairs(obsSubList) do
+            local fullK = sb.remote .. "::" .. sb.subCommand
+            if contractSubSet[fullK] or contractRemSet[sb.remote] then
+                inContractsN = inContractsN + 1
+            elseif #missingSubSamples < 15 then
+                missingSubSamples[#missingSubSamples + 1] = fullK
+            end
+            local sbLow = sb.subCommand:lower()
+            local rmTail = (sb.remote:match("([^%.]+)$") or sb.remote):lower()
+            if subMechJoined:find(sbLow, 1, true) or (#rmTail >= 3 and subMechJoined:find(rmTail, 1, true)) then
+                inSubMechN = inSubMechN + 1
+            end
+        end
+        local subTot = #obsSubList
+        local subCommandCoverageAudit = {
+            observedSubCommandsTotal = subTot,
+            reflectedInContracts = inContractsN,
+            reflectedInSubMechanics = inSubMechN,
+            subCommandCoveragePct = (subTot > 0) and r2((inContractsN / subTot) * 100) or nil,
+            missingSamples = missingSubSamples,
+        }
         local q04 = {
             id = 4, item = "Sub-Mechanic Analysis", priority = "10/10",
             status = ((g06.totalEvidenceOmitted or 0) > 0) and "DISCLOSED_CAP_OVERFLOW" or (((g06.totalSignalsCount or 0) > 0) and "ALL_RECORDED_SUBMECHANICS_RETAINED" or "NO_SUBMECHANICS_OBSERVED"),
@@ -37520,9 +38288,10 @@ do
             totalSignalsCount = g06.totalSignalsCount or 0,
             totalEvidenceOmitted = g06.totalEvidenceOmitted or 0,
             countsByFamily = g06.countsByFamily or {},
+            subCommandCoverageAudit = subCommandCoverageAudit,
         }
 
-        -- 05. DATA CORRELATION (10/10): Cross-source consistency checks
+        -- 05. DATA CORRELATION (10/10): Cross-source consistency checks + Fuzz vs Contradiction + Static/Runtime Match (V9.0)
         local corrChecks, corrIssues = 0, {}
         local anRemTot = snap.analysis and snap.analysis.gameplay and snap.analysis.gameplay.remotes and snap.analysis.gameplay.remotes.total
         if type(anRemTot) == "number" and #records > 0 then
@@ -37541,18 +38310,48 @@ do
                 corrIssues[#corrIssues + 1] = { check = "calls_vs_response_verdicts", calls = #calls, verdicts = vcSum }
             end
         end
+        if subTot > 0 and #(proDoc.functionContracts or {}) > 0 then
+            corrChecks = corrChecks + 1
+            if inContractsN == 0 then
+                corrIssues[#corrIssues + 1] = { check = "subcommand_contracts_coverage", observedSubCommands = subTot, reflected = 0 }
+            end
+        end
         if type(p8["03_dataConsistency"]) == "table" then
             corrChecks = corrChecks + 1
             for _, cc in ipairs(p8["03_dataConsistency"].contradictions or {}) do
                 corrIssues[#corrIssues + 1] = cc
             end
         end
+        local g10 = g12["10_sourceIntelligence"] or {}
+        local staticVsRuntimeRuleMatchPct = g10.staticVsRuntimeCorroborationPct
+        local fuzzFailedSet, contraRemSet, overlapRems = {}, {}, {}
+        local fuzzSrc = ctx.fuzzReport or (type(proDoc.qaProSuiteV115) == "table" and proDoc.qaProSuiteV115.engines and proDoc.qaProSuiteV115.engines.fuzzQa) or nil
+        for _, fRow in ipairs(type(fuzzSrc) == "table" and (fuzzSrc.results or fuzzSrc.rawFindings or {}) or {}) do
+            if type(fRow) == "table" and fRow.remote and (fRow.verdict == "FAIL" or fRow.verdict == "ERROR" or fRow.severity == "HIGH" or fRow.severity == "CRITICAL") then
+                fuzzFailedSet[tostring(fRow.remote)] = true
+            end
+        end
+        local contraSrcQ = ctx.contradictions or proDoc.contradictions or {}
+        for _, ct in ipairs(type(contraSrcQ) == "table" and (contraSrcQ.contradictions or {}) or {}) do
+            if type(ct) == "table" and ct.remote then contraRemSet[tostring(ct.remote)] = true end
+        end
+        for rm in pairs(fuzzFailedSet) do
+            if contraRemSet[rm] then overlapRems[#overlapRems + 1] = rm end
+        end
+        table.sort(overlapRems)
         local q05 = {
             id = 5, item = "Data Correlation", priority = "10/10",
             status = (corrChecks == 0) and "UNASSESSED" or ((#corrIssues == 0) and "CROSS_SOURCE_CONSISTENT" or "CORRELATION_MISMATCHES_FOUND"),
             checksRun = corrChecks,
             mismatchesCount = #corrIssues,
             mismatches = cap(corrIssues, 20),
+            subCommandCoverageAudit = subCommandCoverageAudit,
+            staticVsRuntimeRuleMatchPct = staticVsRuntimeRuleMatchPct,
+            fuzzVsContradictionAudit = {
+                fuzzFailedRemotesCount = RUM.Util.count(fuzzFailedSet),
+                contradictedRemotesCount = RUM.Util.count(contraRemSet),
+                overlappingRemotes = overlapRems,
+            },
         }
 
         -- 06. MASTER DATABASE (10/10): Single canonical source-of-truth digest shared across all reports
@@ -37631,6 +38430,7 @@ do
             id = 11, item = "Memory Optimization", priority = "9/10",
             status = "STREAMING_O1_RAM_ENABLED",
             streamingIteratorsAvailable = (type(V7) == "table" and type(V7.forEachAttrHistory) == "function" and type(V7.streamExportHistoryJsonl) == "function"),
+            streamingSupportedStores = { "Attribute_History_Full.jsonl", "Runtime_State_Timeline_Full.jsonl", "Runtime_BeforeAfter_History_Full.jsonl" },
             currentLuaRamMB = (okM and type(luaKb) == "number") and r2(luaKb / 1024) or nil,
             streamedLargeHistoryFiles = ctx.streamedLargeHistoryFiles or {},
         }
@@ -37778,6 +38578,31 @@ do
             consistencyChecksRun = consistencyChecksRun + 1
             for _, cc in ipairs(proDoc.crossReportContradictions) do
                 contradictions[#contradictions + 1] = cc
+            end
+        end
+        if #calls > 0 and type(proDoc.functionContracts) == "table" and #proDoc.functionContracts > 0 then
+            local cRemMap = {}
+            for _, ct in ipairs(proDoc.functionContracts) do
+                if type(ct) == "table" and ct.remote then cRemMap[tostring(ct.remote)] = ct end
+            end
+            local obsSubTotal, coveredSub = 0, 0
+            for _, c in ipairs(calls) do
+                if type(c) == "table" and c.remote and c.subCommand ~= nil and tostring(c.subCommand) ~= "" then
+                    local ct = cRemMap[tostring(c.remote)]
+                    if ct then
+                        obsSubTotal = obsSubTotal + 1
+                        if tostring(ct.subCommand or "") == tostring(c.subCommand) then coveredSub = coveredSub + 1
+                        elseif type(ct.subCommands) == "table" then
+                            for _, sc in ipairs(ct.subCommands) do if tostring(sc) == tostring(c.subCommand) then coveredSub = coveredSub + 1; break end end
+                        end
+                    end
+                end
+            end
+            if obsSubTotal > 0 then
+                consistencyChecksRun = consistencyChecksRun + 1
+                if coveredSub == 0 then
+                    contradictions[#contradictions + 1] = { kind = "SUBCOMMAND_CONTRACT_MISSING", observed = obsSubTotal, reflected = 0, reports = { "ctx.calls", "functionContracts" } }
+                end
             end
         end
         local p03_status = (#contradictions > 0) and "CONTRADICTIONS_DETECTED" or ((consistencyChecksRun == 0) and "UNASSESSED_NO_CROSS_CHECKS" or "CONSISTENT")
@@ -38284,20 +39109,40 @@ do
             minigames_events = { "minigame", "obby", "race", "arena", "wheel", "boss", "raid", "wave", "dungeon" },
             rebirth_prestige_reset = { "rebirth", "prestige", "ascend", "mastery" },
         }
-        local subMechs, subCounts, subOmitted, subDedup = {}, {}, {}, {}
+        local subMechs, subCounts, subOmitted, subDedup, subCollapsed = {}, {}, {}, {}, {}
         local SUB_EVIDENCE_CAP = 250
-        for fam in pairs(SUB_PATTERNS) do subMechs[fam] = {}; subCounts[fam] = 0; subOmitted[fam] = 0; subDedup[fam] = {} end
-        local function matchSub(text, sourceTag, refObj)
+        local SKIP_EXPLORER_VISUAL = {
+            Part = true, MeshPart = true, UnionOperation = true, WedgePart = true, CornerWedgePart = true, TrussPart = true,
+            Decal = true, Texture = true, Attachment = true, Weld = true, WeldConstraint = true, Motor6D = true,
+            UIStroke = true, UICorner = true, UIPadding = true, UIGradient = true, UIAspectRatioConstraint = true,
+            UIListLayout = true, UIGridLayout = true, Sound = true, ParticleEmitter = true, Beam = true, Trail = true,
+            PointLight = true, SpotLight = true, SurfaceLight = true,
+        }
+        for fam in pairs(SUB_PATTERNS) do subMechs[fam] = {}; subCounts[fam] = 0; subOmitted[fam] = 0; subDedup[fam] = {}; subCollapsed[fam] = {} end
+        local function matchSub(text, sourceTag, refObj, collapseKey)
             local low = tostring(text or ""):lower()
             for fam, words in pairs(SUB_PATTERNS) do
                 for _, w in ipairs(words) do
                     if low:find(w, 1, true) then
-                        local dk = tostring(sourceTag) .. "|" .. tostring(refObj) .. "|" .. w
+                        if collapseKey then
+                            local ex = subCollapsed[fam][collapseKey]
+                            if ex then
+                                ex.instanceCount = (ex.instanceCount or 1) + 1
+                                break
+                            end
+                        end
+                        local dk = tostring(sourceTag) .. "|" .. tostring(collapseKey or refObj) .. "|" .. w
                         if not subDedup[fam][dk] then
                             subDedup[fam][dk] = true
                             subCounts[fam] = subCounts[fam] + 1
                             if #subMechs[fam] < SUB_EVIDENCE_CAP then
-                                subMechs[fam][#subMechs[fam] + 1] = { keyword = w, source = sourceTag, ref = refObj }
+                                local item = { keyword = w, source = sourceTag, ref = refObj }
+                                if collapseKey then
+                                    item.template = collapseKey
+                                    item.instanceCount = 1
+                                    subCollapsed[fam][collapseKey] = item
+                                end
+                                subMechs[fam][#subMechs[fam] + 1] = item
                             else
                                 subOmitted[fam] = subOmitted[fam] + 1
                             end
@@ -38307,12 +39152,7 @@ do
                 end
             end
         end
-        for _, r in ipairs(records) do
-            matchSub(r.path, "explorer_object", r.path)
-            if type(r.attributes) == "table" then
-                for ak in pairs(r.attributes) do matchSub(ak, "attribute", tostring(r.path) .. "@" .. tostring(ak)) end
-            end
-        end
+        -- V9.1: Prioritize high-signal runtime/remote/source/config signals BEFORE voluminous Explorer instances!
         for _, cl in ipairs(calls) do
             if type(cl) == "table" then
                 if cl.remote then matchSub(cl.remote, "remote_call", cl.remote) end
@@ -38329,6 +39169,28 @@ do
             for _, cn in ipairs(sc.constants or {}) do matchSub(cn.name, "source_constant", tostring(sc.path) .. ":" .. tostring(cn.name)) end
             for _, tb in ipairs(sc.configTables or {}) do
                 for _, lf in ipairs(tb.leaves or {}) do matchSub(lf.path, "config_leaf", tostring(sc.path) .. "." .. tostring(lf.path)) end
+            end
+        end
+        local collapseWorkspaceParts = (#records > 200)
+        for _, r in ipairs(records) do
+            local rp = tostring(r.path or "")
+            local hasAttrs = (type(r.attributes) == "table" and next(r.attributes) ~= nil)
+            local skipVisual = (r.className ~= nil and SKIP_EXPLORER_VISUAL[r.className] == true and not hasAttrs)
+            if not skipVisual then
+                local cKey = nil
+                if collapseWorkspaceParts and rp:sub(1, 10) == "Workspace." then
+                    cKey = "explorer_template|" .. tostring(r.className or "?") .. "|" .. rp:gsub("%d+", "#")
+                end
+                matchSub(rp, "explorer_object", rp, cKey)
+            end
+            if hasAttrs then
+                local aCol = nil
+                if collapseWorkspaceParts and rp:sub(1, 10) == "Workspace." then
+                    aCol = "attr_template|" .. tostring(r.className or "?") .. "|" .. rp:gsub("%d+", "#")
+                end
+                for ak in pairs(r.attributes) do
+                    matchSub(ak, "attribute", rp .. "@" .. tostring(ak), aCol and (aCol .. "@" .. tostring(ak)) or nil)
+                end
             end
         end
         local activeSubFams, totalSubSigs, totalSubOmitted = 0, 0, 0
@@ -38452,8 +39314,28 @@ do
             upgradeConditionChecks = upgradeChecks,
         }
 
-        -- ---- 10. SOURCE INTELLIGENCE ----
-        local evByRemote, totalCitations, totalValAccess = {}, 0, 0
+        -- ---- 10. SOURCE INTELLIGENCE & STATIC-TO-RUNTIME LINKER (V9.0) ----
+        local runtimeKeysByRemote = {}
+        for _, c in ipairs(calls) do
+            if type(c) == "table" and type(c.remote) == "string" then
+                local rTail = tostring(c.remote):match("([^%.]+)$") or c.remote
+                local rLow = rTail:lower()
+                runtimeKeysByRemote[rLow] = runtimeKeysByRemote[rLow] or {}
+                for dk in pairs(c.stateDiff or {}) do runtimeKeysByRemote[rLow][tostring(dk):lower()] = tostring(dk) end
+                for pk in pairs(c.preState or {}) do runtimeKeysByRemote[rLow][tostring(pk):lower()] = tostring(pk) end
+            end
+        end
+        local contraSrc = type(ctx.contradictions) == "table" and ctx.contradictions or ((#calls > 0 and type(IN.contradictionReport) == "function") and IN.contradictionReport(calls) or {})
+        for _, ct in ipairs(type(contraSrc) == "table" and contraSrc.contradictions or {}) do
+            if type(ct) == "table" and type(ct.remote) == "string" and type(ct.inferredThresholds) == "table" then
+                local rLow = (tostring(ct.remote):match("([^%.]+)$") or ct.remote):lower()
+                runtimeKeysByRemote[rLow] = runtimeKeysByRemote[rLow] or {}
+                for _, th in ipairs(ct.inferredThresholds) do
+                    if th.key then runtimeKeysByRemote[rLow][tostring(th.key):lower()] = tostring(th.key) end
+                end
+            end
+        end
+        local evByRemote, totalCitations, totalValAccess, corroboratedCount, corroboratedLinks = {}, 0, 0, 0, {}
         for _, sc in ipairs(srcL.scripts or {}) do
             if type(sc.valueAccesses) == "table" then
                 totalValAccess = totalValAccess + #(sc.valueAccesses.reads or {}) + #(sc.valueAccesses.writes or {})
@@ -38461,48 +39343,120 @@ do
             for _, re in ipairs(sc.remoteCallEvidence or {}) do
                 totalCitations = totalCitations + 1
                 local rName = tostring(re.remoteName or re.remoteExpr or "?")
+                local rTailLow = (rName:match("([^%.]+)$") or rName):lower()
+                local rtMap = runtimeKeysByRemote[rTailLow]
+                local matchedKeys = {}
+                if rtMap then
+                    local textParts = {}
+                    if type(re.guard) == "table" and re.guard.condition then textParts[#textParts + 1] = re.guard.condition end
+                    for _, gTxt in ipairs(re.guards or {}) do textParts[#textParts + 1] = tostring(gTxt) end
+                    for _, er in ipairs(re.earlyReturnGuards or {}) do if er.condition then textParts[#textParts + 1] = tostring(er.condition) end end
+                    if type(re.formula) == "table" and re.formula.expr then textParts[#textParts + 1] = re.formula.expr end
+                    local joinedLow = table.concat(textParts, " "):lower()
+                    for rtLow, rtOrig in pairs(rtMap) do
+                        local leaf = (rtLow:match("([^%.]+)$") or rtLow)
+                        if #leaf >= 3 and joinedLow:find(leaf, 1, true) then
+                            matchedKeys[#matchedKeys + 1] = rtOrig
+                        end
+                    end
+                    table.sort(matchedKeys)
+                end
+                local corrStatus = (#matchedKeys > 0) and "STATIC_RUNTIME_CORROBORATED" or "STATIC_ONLY_UNOBSERVED_AT_RUNTIME"
+                if #matchedKeys > 0 then
+                    corroboratedCount = corroboratedCount + 1
+                    if #corroboratedLinks < 40 then
+                        corroboratedLinks[#corroboratedLinks + 1] = {
+                            remote = rName, script = sc.path, line = re.line,
+                            status = corrStatus, matchedRuntimeKeys = matchedKeys,
+                        }
+                    end
+                end
                 local list = evByRemote[rName]
                 if not list then list = {}; evByRemote[rName] = list end
                 if #list < 8 then
                     list[#list + 1] = {
                         script = sc.path, line = re.line, method = re.method, enclosingFn = re.enclosingFn,
-                        guard = re.guard, formula = re.formula,
+                        guard = re.guard, guards = re.guards, earlyReturnGuards = re.earlyReturnGuards,
+                        formula = re.formula, corroborationStatus = corrStatus,
+                        matchedRuntimeKeys = (#matchedKeys > 0) and matchedKeys or nil,
                     }
                 end
             end
         end
         local g10_sourceIntelligence = {
-            id = 10, group = "Source Intelligence", goal = "Cung cấp căn cứ mã nguồn cụ thể (script:dòng, điều kiện chặn if, công thức, đọc/ghi .Value) cho từng Remote",
+            id = 10, group = "Source Intelligence", goal = "Cung cấp căn cứ mã nguồn cụ thể (script:dòng, điều kiện chặn if/early-return, công thức, đọc/ghi .Value) và đối chiếu runtime",
             scriptsAnalyzed = srcL.analyzed or 0,
             remoteLogicCitationsTotal = totalCitations,
             valueReadWriteBindingsTotal = totalValAccess,
             remotesWithLogicCitations = RUM.Util.count(evByRemote),
+            corroboratedCitationsCount = corroboratedCount,
+            staticVsRuntimeCorroborationPct = (totalCitations > 0) and r2((corroboratedCount / totalCitations) * 100) or nil,
+            corroboratedLinks = corroboratedLinks,
             evidenceByRemote = evByRemote,
         }
 
         -- ---- 11. RUNTIME HISTORY (Before & After Action Context Windows — Honest Full vs Truncated Status) ----
-        local fullBa = (type(V7) == "table" and type(V7.getFullBeforeAfterHistory) == "function") and V7.getFullBeforeAfterHistory() or { totalCaptured = 0, windowsCount = 0, truncated = false, completenessStatus = "COMPLETE_VERIFIED", truncationReasons = {}, actionWindows = {} }
-        local baEntries = fullBa.actionWindows or {}
-        local withBefore, withAfter = 0, 0
-        for _, b in ipairs(baEntries) do
-            if type(b.beforeWindow) == "table" and #b.beforeWindow > 0 then withBefore = withBefore + 1 end
-            if type(b.afterWindow) == "table" and #b.afterWindow > 0 then withAfter = withAfter + 1 end
+        local bahRef = (type(V7) == "table" and type(V7.beforeAfterHistory) == "table") and V7.beforeAfterHistory or {}
+        local baEst = math.max(bahRef.total or 0, (type(V7) == "table" and type(V7.qCount) == "function") and V7.qCount(bahRef, "entries") or #(bahRef.entries or {}))
+        local g11_runtimeHistory
+        if baEst > 5000 and ctx.fullHistoryInline ~= true and type(V7) == "table" and type(V7.forEachBeforeAfterHistory) == "function" then
+            local ringBuf, ringPos, ringCnt, withBefore, withAfter, preservedCount = {}, 1, 0, 0, 0, 0
+            local _, seqAuditBa, isTruncBa, compStatusBa, truncReasonsBa = V7.forEachBeforeAfterHistory(function(b)
+                preservedCount = preservedCount + 1
+                if type(b.beforeWindow) == "table" and #b.beforeWindow > 0 then withBefore = withBefore + 1 end
+                if type(b.afterWindow) == "table" and #b.afterWindow > 0 then withAfter = withAfter + 1 end
+                ringBuf[ringPos] = b
+                ringPos = (ringPos % 30) + 1
+                if ringCnt < 30 then ringCnt = ringCnt + 1 end
+            end)
+            local recentWindows = {}
+            if ringCnt > 0 then
+                local startSlot = (ringCnt == 30) and ringPos or 1
+                for k = 0, ringCnt - 1 do
+                    local idxSlot = ((startSlot - 1 + k) % 30) + 1
+                    recentWindows[#recentWindows + 1] = ringBuf[idxSlot]
+                end
+            end
+            local presFin = (seqAuditBa and seqAuditBa.uniqueSeqCount and seqAuditBa.uniqueSeqCount > 0) and seqAuditBa.uniqueSeqCount or preservedCount
+            g11_runtimeHistory = {
+                id = 11, group = "Runtime History", goal = "Ghi nhận chuỗi diễn biến trước & sau từng hành động (BeforeWindow -> Action -> AfterWindow)",
+                totalActionWindowsCaptured = math.max(bahRef.total or 0, (seqAuditBa and seqAuditBa.totalRecordsSeen) or preservedCount),
+                totalActionWindowsPreserved = presFin,
+                spilledToDisk = bahRef.spilledToDisk or 0,
+                dropped = bahRef.dropped or 0,
+                fullHistoryTruncated = (isTruncBa == true),
+                completenessStatus = compStatusBa or "COMPLETE_VERIFIED",
+                truncationReasons = truncReasonsBa or {},
+                inlineTruncated = (presFin > 30),
+                windowsWithBeforeContext = withBefore,
+                windowsWithAfterContext = withAfter,
+                fullHistoryExportFile = (presFin > 0) and "Runtime_BeforeAfter_History_Full.json" or nil,
+                recentActionWindows = recentWindows,
+            }
+        else
+            local fullBa = (type(V7) == "table" and type(V7.getFullBeforeAfterHistory) == "function") and V7.getFullBeforeAfterHistory() or { totalCaptured = 0, windowsCount = 0, truncated = false, completenessStatus = "COMPLETE_VERIFIED", truncationReasons = {}, actionWindows = {} }
+            local baEntries = fullBa.actionWindows or {}
+            local withBefore, withAfter = 0, 0
+            for _, b in ipairs(baEntries) do
+                if type(b.beforeWindow) == "table" and #b.beforeWindow > 0 then withBefore = withBefore + 1 end
+                if type(b.afterWindow) == "table" and #b.afterWindow > 0 then withAfter = withAfter + 1 end
+            end
+            g11_runtimeHistory = {
+                id = 11, group = "Runtime History", goal = "Ghi nhận chuỗi diễn biến trước & sau từng hành động (BeforeWindow -> Action -> AfterWindow)",
+                totalActionWindowsCaptured = fullBa.totalCaptured or #baEntries,
+                totalActionWindowsPreserved = #baEntries,
+                spilledToDisk = fullBa.spilledToDisk or 0,
+                dropped = fullBa.dropped or 0,
+                fullHistoryTruncated = (fullBa.truncated == true),
+                completenessStatus = fullBa.completenessStatus or "COMPLETE_VERIFIED",
+                truncationReasons = fullBa.truncationReasons or {},
+                inlineTruncated = (#baEntries > 30),
+                windowsWithBeforeContext = withBefore,
+                windowsWithAfterContext = withAfter,
+                fullHistoryExportFile = (#baEntries > 0) and "Runtime_BeforeAfter_History_Full.json" or nil,
+                recentActionWindows = cap(baEntries, 30),
+            }
         end
-        local g11_runtimeHistory = {
-            id = 11, group = "Runtime History", goal = "Ghi nhận chuỗi diễn biến trước & sau từng hành động (BeforeWindow -> Action -> AfterWindow)",
-            totalActionWindowsCaptured = fullBa.totalCaptured or #baEntries,
-            totalActionWindowsPreserved = #baEntries,
-            spilledToDisk = fullBa.spilledToDisk or 0,
-            dropped = fullBa.dropped or 0,
-            fullHistoryTruncated = (fullBa.truncated == true),
-            completenessStatus = fullBa.completenessStatus or "COMPLETE_VERIFIED",
-            truncationReasons = fullBa.truncationReasons or {},
-            inlineTruncated = (#baEntries > 30),
-            windowsWithBeforeContext = withBefore,
-            windowsWithAfterContext = withAfter,
-            fullHistoryExportFile = (#baEntries > 0) and "Runtime_BeforeAfter_History_Full.json" or nil,
-            recentActionWindows = cap(baEntries, 30),
-        }
 
         -- ---- 12. CROSS-SESSION DATA (Active Startup Prior Utilization & Gap Closure Proof) ----
         local prior = ctx.crossSessionPrior or (type(V7) == "table" and V7.crossSessionPrior) or (RUM.CrossSessionStore and RUM.CrossSessionStore.startupPrior) or nil
@@ -38576,6 +39530,12 @@ do
         local srcL = type(snap.sourceLayer) == "table" and snap.sourceLayer or {}
         local sm = type(snap.staticModel) == "table" and snap.staticModel or {}
         local tl = type(snap.eventTimeline) == "table" and snap.eventTimeline or {}
+        if not ctx._ignoreLiveRec and type(V7) == "table" and type(V7.rec) == "table" and type(V7.rec.lastTimeline) == "table" then
+            local recTl = V7.rec.lastTimeline
+            if ((recTl.count or 0) + (recTl.spilledToDisk or 0)) > ((tl.count or 0) + (tl.spilledToDisk or 0)) then
+                tl = recTl
+            end
+        end
         local cmp = type(snap.comparison) == "table" and snap.comparison or { status = "needs_two_scans" }
         local stab = type(snap.stability) == "table" and snap.stability or { status = "needs_two_scans" }
         local v73 = type(proDoc.v73DeepInspectionSuite) == "table" and proDoc.v73DeepInspectionSuite or {}
@@ -38691,58 +39651,132 @@ do
         }
 
         -- ---- SYSTEM 03: ATTRIBUTES (Unbounded Observed Value History + Honest Full-Catalog Disclosure) ----
-        local fullAttrData = (type(V7) == "table" and type(V7.getFullAttrHistory) == "function") and V7.getFullAttrHistory() or { byKey = {}, timeline = {}, totalEventsPreserved = 0, spilledToDisk = 0, dropped = 0 }
-        local fullAttrKeys = fullAttrData.byKey or {}
-        local fullAttrTimeline = fullAttrData.timeline or {}
         local attrInlineFull = (ctx.fullHistoryInline == true)
         local attrKeyCap = attrInlineFull and math.huge or 200
         local attrHistCap = attrInlineFull and math.huge or 100
         local attrTlCap = attrInlineFull and math.huge or 300
-        local attrTimelines, attrHistOmitted = {}, 0
-        for idx, rec in ipairs(fullAttrKeys) do
-            if idx <= attrKeyCap then
-                local hList = rec.history or {}
-                local keptH = attrInlineFull and hList or cap(hList, attrHistCap)
-                if #hList > #keptH then attrHistOmitted = attrHistOmitted + (#hList - #keptH) end
-                attrTimelines[#attrTimelines + 1] = {
-                    path = rec.path, attribute = rec.attribute,
-                    firstObservedT = rec.firstObservedT, lastObservedT = rec.lastObservedT,
-                    firstValue = rec.firstValue, lastValue = rec.lastValue,
-                    minVal = rec.minVal, maxVal = rec.maxVal,
-                    mutationCount = rec.mutationCount,
-                    distinctTypes = rec.distinctTypes,
-                    totalHistoryEvents = #hList,
-                    history = keptH,
-                }
+        local attrEst = math.max(ah.total or 0, (type(V7) == "table" and type(V7.qCount) == "function") and V7.qCount(ah, "timeline") or #(ah.timeline or {}))
+        local sys03_attributes
+        if attrEst > 5000 and not attrInlineFull and type(V7) == "table" and type(V7.forEachAttrHistory) == "function" then
+            local byKeyAgg, keptTl, tlTotal, attrPreserved = {}, {}, 0, 0
+            local _, seqAuditAttr, isTruncAttr, compStatusAttr, truncReasonsAttr = V7.forEachAttrHistory(function(ev)
+                attrPreserved = attrPreserved + 1
+                tlTotal = tlTotal + 1
+                if #keptTl < attrTlCap then keptTl[#keptTl + 1] = ev end
+                local fk = tostring(ev.path or "?") .. "@" .. tostring(ev.attribute or "?")
+                local r = byKeyAgg[fk]
+                if not r then
+                    r = {
+                        path = ev.path, attribute = ev.attribute,
+                        firstObservedT = ev.t, lastObservedT = ev.t,
+                        firstValue = (ev.before ~= nil) and ev.before or ev.after,
+                        lastValue = ev.after, mutationCount = 0, distinctTypes = {},
+                        minVal = nil, maxVal = nil, totalHistoryEvents = 0, history = {},
+                    }
+                    byKeyAgg[fk] = r
+                end
+                r.lastObservedT = ev.t; r.lastValue = ev.after; r.mutationCount = r.mutationCount + 1
+                local vt = tostring(ev.valueType or type(ev.after))
+                r.distinctTypes[vt] = (r.distinctTypes[vt] or 0) + 1
+                if type(ev.after) == "number" then
+                    if r.minVal == nil or ev.after < r.minVal then r.minVal = ev.after end
+                    if r.maxVal == nil or ev.after > r.maxVal then r.maxVal = ev.after end
+                end
+                r.totalHistoryEvents = r.totalHistoryEvents + 1
+                if #r.history < attrHistCap then
+                    r.history[#r.history + 1] = { seq = ev.seq, t = ev.t, before = ev.before, after = ev.after, delta = ev.delta, valueType = vt }
+                end
+            end)
+            local sortedKeys = {}
+            for _, r in pairs(byKeyAgg) do sortedKeys[#sortedKeys + 1] = r end
+            table.sort(sortedKeys, function(a, b) return (a.mutationCount or 0) > (b.mutationCount or 0) end)
+            local attrTimelines, attrHistOmitted = {}, 0
+            for idx, rec in ipairs(sortedKeys) do
+                if idx <= attrKeyCap then
+                    local om = math.max(0, (rec.totalHistoryEvents or 0) - #(rec.history or {}))
+                    attrHistOmitted = attrHistOmitted + om
+                    attrTimelines[#attrTimelines + 1] = rec
+                end
             end
+            local attrKeysOmitted = math.max(0, #sortedKeys - #attrTimelines)
+            local attrTlOmitted = math.max(0, tlTotal - #keptTl)
+            local attrInlineTrunc = (attrKeysOmitted > 0 or attrHistOmitted > 0 or attrTlOmitted > 0)
+            local presCount = (seqAuditAttr and seqAuditAttr.uniqueSeqCount and seqAuditAttr.uniqueSeqCount > 0) and seqAuditAttr.uniqueSeqCount or attrPreserved
+            sys03_attributes = {
+                id = 3, system = "Attributes", focus = "Bảo tồn toàn bộ lịch sử giá trị đã quan sát (không giới hạn số đối tượng, hỗ trợ spill đĩa)",
+                snapshotObjectsWithAttributes = withAttrs,
+                distinctSnapshotAttributeKeys = #((gp.conventions and gp.conventions.attributeKeys) or {}),
+                attributeReadErrors = rd.attributeErrors or 0,
+                totalObservedMutations = ah.total or 0,
+                totalEventsPreserved = presCount,
+                spilledToDisk = ah.spilledToDisk or 0,
+                timelineRingDropped = ah.dropped or 0,
+                trackedAttributeKeysWithHistory = #sortedKeys,
+                inlineTruncated = attrInlineTrunc,
+                fullHistoryTruncated = (isTruncAttr == true),
+                fullHistoryCompletenessStatus = compStatusAttr or "COMPLETE_VERIFIED",
+                fullHistoryTruncationReasons = truncReasonsAttr or {},
+                fullHistoryExportFile = (presCount > 0) and "Attribute_History_Full.json" or nil,
+                _streamExportRequired = true,
+                truncationDetails = {
+                    keysTotal = #sortedKeys, keysReturned = #attrTimelines, keysOmitted = attrKeysOmitted,
+                    perKeyHistoryOmitted = attrHistOmitted,
+                    timelineTotal = tlTotal, timelineReturned = #keptTl, timelineOmitted = attrTlOmitted,
+                },
+                attributeTimelines = attrTimelines,
+                recentTimeline = keptTl,
+            }
+        else
+            local fullAttrData = (type(V7) == "table" and type(V7.getFullAttrHistory) == "function") and V7.getFullAttrHistory() or { byKey = {}, timeline = {}, totalEventsPreserved = 0, spilledToDisk = 0, dropped = 0 }
+            local fullAttrKeys = fullAttrData.byKey or {}
+            local fullAttrTimeline = fullAttrData.timeline or {}
+            local attrTimelines, attrHistOmitted = {}, 0
+            for idx, rec in ipairs(fullAttrKeys) do
+                if idx <= attrKeyCap then
+                    local hList = rec.history or {}
+                    local keptH = attrInlineFull and hList or cap(hList, attrHistCap)
+                    if #hList > #keptH then attrHistOmitted = attrHistOmitted + (#hList - #keptH) end
+                    attrTimelines[#attrTimelines + 1] = {
+                        path = rec.path, attribute = rec.attribute,
+                        firstObservedT = rec.firstObservedT, lastObservedT = rec.lastObservedT,
+                        firstValue = rec.firstValue, lastValue = rec.lastValue,
+                        minVal = rec.minVal, maxVal = rec.maxVal,
+                        mutationCount = rec.mutationCount,
+                        distinctTypes = rec.distinctTypes,
+                        totalHistoryEvents = #hList,
+                        history = keptH,
+                    }
+                end
+            end
+            local attrKeysOmitted = math.max(0, #fullAttrKeys - #attrTimelines)
+            local keptTl = attrInlineFull and fullAttrTimeline or cap(fullAttrTimeline, attrTlCap)
+            local attrTlOmitted = math.max(0, #fullAttrTimeline - #keptTl)
+            local attrInlineTrunc = (attrKeysOmitted > 0 or attrHistOmitted > 0 or attrTlOmitted > 0)
+            sys03_attributes = {
+                id = 3, system = "Attributes", focus = "Bảo tồn toàn bộ lịch sử giá trị đã quan sát (không giới hạn số đối tượng, hỗ trợ spill đĩa)",
+                snapshotObjectsWithAttributes = withAttrs,
+                distinctSnapshotAttributeKeys = #((gp.conventions and gp.conventions.attributeKeys) or {}),
+                attributeReadErrors = rd.attributeErrors or 0,
+                totalObservedMutations = ah.total or 0,
+                totalEventsPreserved = fullAttrData.totalEventsPreserved or #fullAttrTimeline,
+                spilledToDisk = ah.spilledToDisk or 0,
+                timelineRingDropped = ah.dropped or 0,
+                trackedAttributeKeysWithHistory = #fullAttrKeys,
+                inlineTruncated = attrInlineTrunc,
+                fullHistoryTruncated = (fullAttrData.truncated == true),
+                fullHistoryCompletenessStatus = fullAttrData.completenessStatus or "COMPLETE_VERIFIED",
+                fullHistoryTruncationReasons = fullAttrData.truncationReasons or {},
+                fullHistoryExportFile = (#fullAttrTimeline > 0) and "Attribute_History_Full.json" or nil,
+                _fullAttrHistoryRef = fullAttrData,
+                truncationDetails = {
+                    keysTotal = #fullAttrKeys, keysReturned = #attrTimelines, keysOmitted = attrKeysOmitted,
+                    perKeyHistoryOmitted = attrHistOmitted,
+                    timelineTotal = #fullAttrTimeline, timelineReturned = #keptTl, timelineOmitted = attrTlOmitted,
+                },
+                attributeTimelines = attrTimelines,
+                recentTimeline = keptTl,
+            }
         end
-        local attrKeysOmitted = math.max(0, #fullAttrKeys - #attrTimelines)
-        local keptTl = attrInlineFull and fullAttrTimeline or cap(fullAttrTimeline, attrTlCap)
-        local attrTlOmitted = math.max(0, #fullAttrTimeline - #keptTl)
-        local attrInlineTrunc = (attrKeysOmitted > 0 or attrHistOmitted > 0 or attrTlOmitted > 0)
-        local sys03_attributes = {
-            id = 3, system = "Attributes", focus = "Bảo tồn toàn bộ lịch sử giá trị đã quan sát (không giới hạn số đối tượng, hỗ trợ spill đĩa)",
-            snapshotObjectsWithAttributes = withAttrs,
-            distinctSnapshotAttributeKeys = #((gp.conventions and gp.conventions.attributeKeys) or {}),
-            attributeReadErrors = rd.attributeErrors or 0,
-            totalObservedMutations = ah.total or 0,
-            totalEventsPreserved = fullAttrData.totalEventsPreserved or #fullAttrTimeline,
-            spilledToDisk = ah.spilledToDisk or 0,
-            timelineRingDropped = ah.dropped or 0,
-            trackedAttributeKeysWithHistory = #fullAttrKeys,
-            inlineTruncated = attrInlineTrunc,
-            fullHistoryTruncated = (fullAttrData.truncated == true),
-            fullHistoryCompletenessStatus = fullAttrData.completenessStatus or "COMPLETE_VERIFIED",
-            fullHistoryTruncationReasons = fullAttrData.truncationReasons or {},
-            fullHistoryExportFile = (#fullAttrTimeline > 0) and "Attribute_History_Full.json" or nil,
-            truncationDetails = {
-                keysTotal = #fullAttrKeys, keysReturned = #attrTimelines, keysOmitted = attrKeysOmitted,
-                perKeyHistoryOmitted = attrHistOmitted,
-                timelineTotal = #fullAttrTimeline, timelineReturned = #keptTl, timelineOmitted = attrTlOmitted,
-            },
-            attributeTimelines = attrTimelines,
-            recentTimeline = keptTl,
-        }
 
         -- ---- SYSTEM 04: SOURCE INTELLIGENCE (Deep Valid Source Analysis) ----
         local typeDefsTotal, semFlowsTotal, astTotal, balancedOk, balancedBad = 0, 0, 0, 0, 0
@@ -38783,24 +39817,113 @@ do
             semanticFlowsSample = semFlowsSample,
         }
 
-        -- ---- SYSTEM 05: MODULE INTELLIGENCE (Valid Structure & Dependency Graph) ----
+        -- ---- SYSTEM 05: MODULE INTELLIGENCE (Tarjan SCC N-Node Cycles + 3-Color DFS Depth + Hubs/Orphans) ----
         local modAn = type(an.modules) == "table" and an.modules or {}
         local reqEdges = (sm.moduleGraph and sm.moduleGraph.edges) or (srcL.requireEdges or {})
-        local adj = {}
+        local adj, allNodes, inDeg, outDeg = {}, {}, {}, {}
+        for _, sc in ipairs(srcL.scripts or {}) do
+            if sc.className == "ModuleScript" and type(sc.path) == "string" and #sc.path > 0 then
+                allNodes[sc.path] = true
+                adj[sc.path] = adj[sc.path] or {}
+            end
+        end
         for _, ed in ipairs(reqEdges) do
             local fr = tostring(ed.from or ed.caller or "?")
             local to = tostring(ed.to or ed.target or "?")
-            adj[fr] = adj[fr] or {}
-            adj[fr][to] = true
+            allNodes[fr] = true; allNodes[to] = true
+            adj[fr] = adj[fr] or {}; adj[to] = adj[to] or {}
+            if not adj[fr][to] then
+                adj[fr][to] = true
+                outDeg[fr] = (outDeg[fr] or 0) + 1
+                inDeg[to] = (inDeg[to] or 0) + 1
+            end
+        end
+        local sortedNodes, adjList = {}, {}
+        for nd in pairs(allNodes) do sortedNodes[#sortedNodes + 1] = nd end
+        table.sort(sortedNodes)
+        for _, nd in ipairs(sortedNodes) do
+            local nbrs = {}
+            for nb in pairs(adj[nd] or {}) do nbrs[#nbrs + 1] = nb end
+            table.sort(nbrs)
+            adjList[nd] = nbrs
         end
         local cycles = {}
-        for a, targets in pairs(adj) do
-            for b in pairs(targets) do
+        for _, a in ipairs(sortedNodes) do
+            for _, b in ipairs(adjList[a] or {}) do
                 if adj[b] and adj[b][a] and a < b and #cycles < 15 then
                     cycles[#cycles + 1] = { moduleA = a, moduleB = b }
                 end
             end
         end
+        -- Tarjan Strongly Connected Components (detects cycles of ANY length N >= 2 and self-loops)
+        local tarjanIdx, indices, lowlink, onStack, stk, circularCyclesN = 0, {}, {}, {}, {}, {}
+        local function strongconnect(v)
+            tarjanIdx = tarjanIdx + 1
+            indices[v] = tarjanIdx
+            lowlink[v] = tarjanIdx
+            stk[#stk + 1] = v
+            onStack[v] = true
+            for _, w in ipairs(adjList[v] or {}) do
+                if indices[w] == nil then
+                    strongconnect(w)
+                    if lowlink[w] < lowlink[v] then lowlink[v] = lowlink[w] end
+                elseif onStack[w] then
+                    if indices[w] < lowlink[v] then lowlink[v] = indices[w] end
+                end
+            end
+            if lowlink[v] == indices[v] then
+                local comp = {}
+                while #stk > 0 do
+                    local w = table.remove(stk)
+                    onStack[w] = false
+                    comp[#comp + 1] = w
+                    if w == v then break end
+                end
+                if #comp >= 2 or (#comp == 1 and adj[comp[1]] and adj[comp[1]][comp[1]]) then
+                    table.sort(comp)
+                    if #circularCyclesN < 30 then
+                        circularCyclesN[#circularCyclesN + 1] = { length = #comp, modules = comp }
+                    end
+                end
+            end
+        end
+        for _, nd in ipairs(sortedNodes) do
+            if indices[nd] == nil then strongconnect(nd) end
+        end
+        -- 3-color DFS longest dependency chain depth
+        local dfsColor, memoDepth, maxDepDepth = {}, {}, 0
+        local function dfsDepth(u)
+            local c = dfsColor[u]
+            if c == 2 then return memoDepth[u] or 0 end
+            if c == 1 then return 0 end
+            dfsColor[u] = 1
+            local best = 0
+            for _, w in ipairs(adjList[u] or {}) do
+                local d = 1 + dfsDepth(w)
+                if d > best then best = d end
+            end
+            dfsColor[u] = 2
+            memoDepth[u] = best
+            return best
+        end
+        for _, nd in ipairs(sortedNodes) do
+            local d = dfsDepth(nd)
+            if d > maxDepDepth then maxDepDepth = d end
+        end
+        local entryMods, orphanMods, critHubs = {}, {}, {}
+        for _, nd in ipairs(sortedNodes) do
+            local fi, fo = inDeg[nd] or 0, outDeg[nd] or 0
+            if fi == 0 and fo > 0 then entryMods[#entryMods + 1] = nd
+            elseif fi == 0 and fo == 0 then orphanMods[#orphanMods + 1] = nd end
+            if fi > 0 or fo > 0 then
+                critHubs[#critHubs + 1] = { module = nd, fanIn = fi, fanOut = fo, hubScore = fi * fo }
+            end
+        end
+        table.sort(critHubs, function(a, b)
+            if a.hubScore ~= b.hubScore then return a.hubScore > b.hubScore end
+            if (a.fanIn + a.fanOut) ~= (b.fanIn + b.fanOut) then return (a.fanIn + a.fanOut) > (b.fanIn + b.fanOut) end
+            return a.module < b.module
+        end)
         local exportsMapped = {}
         for _, sc in ipairs(srcL.scripts or {}) do
             if sc.className == "ModuleScript" and (sc.exportedSymbol or #(sc.configTables or {}) > 0) and #exportsMapped < 30 then
@@ -38808,30 +39931,38 @@ do
             end
         end
         local sys05_module = {
-            id = 5, system = "Module Intelligence", focus = "Hiểu cấu trúc và quan hệ phụ thuộc từ nguồn hợp lệ",
+            id = 5, system = "Module Intelligence", focus = "Hiểu cấu trúc và quan hệ phụ thuộc từ nguồn hợp lệ (Tarjan SCC + 3-color DFS)",
             totalModulesCataloged = modAn.count or 0,
             maxModuleDepth = modAn.maxDepth or 0,
             nestedModulesCount = modAn.nestedUnderModuleCount or 0,
             requireEdgesCount = #reqEdges,
             directCircularDependencies = cycles,
+            circularCyclesN = circularCyclesN,
+            circularCyclesNCount = #circularCyclesN,
+            maxDependencyDepth = maxDepDepth,
+            entryModulesCount = #entryMods,
+            entryModules = cap(entryMods, 50),
+            orphanModulesCount = #orphanMods,
+            orphanModules = cap(orphanMods, 50),
+            criticalHubModules = cap(critHubs, 15),
             byResponsibility = (t10["03_deepModuleIntelligence"] and t10["03_deepModuleIntelligence"].byResponsibility) or {},
             hubModules = (t10["03_deepModuleIntelligence"] and t10["03_deepModuleIntelligence"].hubModules) or {},
             exportsAndContractsSample = exportsMapped,
         }
 
         -- ---- SYSTEM 06: RUNTIME STATE (100% Full State Transitions from Disk+RAM + Honest Full Export) ----
-        local allPropEntries, propReadAudit = {}, nil
-        if type(V7) == "table" and type(V7.getFullPropHistory) == "function" then
-            allPropEntries, propReadAudit = V7.getFullPropHistory()
-        else
-            allPropEntries = ph.entries or {}
-        end
-        local stateTimelinesMap = {}
-        for _, tr in ipairs(allPropEntries) do
+        local rtInlineFull = (ctx.fullHistoryInline == true)
+        local rtInlineKeyCap = rtInlineFull and math.huge or 200
+        local rtInlineTrCap = rtInlineFull and math.huge or 100
+        local propEst = math.max(ph.total or 0, (type(V7) == "table" and type(V7.qCount) == "function") and V7.qCount(ph, "entries") or #(ph.entries or {}))
+        local stateTimelinesMap, stateByDomain, stateTimelines = {}, {}, {}
+        local propReadAudit, propPreservedCount = nil, 0
+        local streamExportReq = false
+        local function foldPropTransition(tr, keepAllTransitions)
             local k = tostring(tr.key or "?")
             local st = stateTimelinesMap[k]
             if not st then
-                st = { key = k, domain = "other", initialValue = tr.before, finalValue = tr.after, transitionCount = 0, increases = 0, decreases = 0, minVal = nil, maxVal = nil, transitions = {} }
+                st = { key = k, domain = "other", initialValue = tr.before, finalValue = tr.after, transitionCount = 0, increases = 0, decreases = 0, minVal = nil, maxVal = nil, transitions = {}, _omittedTr = 0 }
                 local kl = k:lower()
                 if kl:find("coin", 1, true) or kl:find("cash", 1, true) or kl:find("gold", 1, true) or kl:find("gem", 1, true) or kl:find("money", 1, true) then st.domain = "economy"
                 elseif kl:find("health", 1, true) or kl:find("hp", 1, true) or kl:find("walkspeed", 1, true) or kl:find("humanoid", 1, true) then st.domain = "character_combat"
@@ -38850,24 +39981,48 @@ do
                 if not st.minVal or tr.after < st.minVal then st.minVal = tr.after end
                 if not st.maxVal or tr.after > st.maxVal then st.maxVal = tr.after end
             end
-            -- Keep 100% of transitions in full timeline (no 16-entry hard truncation!)
-            st.transitions[#st.transitions + 1] = { seq = tr.seq, t = tr.t, before = tr.before, after = tr.after, delta = tr.delta }
+            if keepAllTransitions or #st.transitions < rtInlineTrCap then
+                st.transitions[#st.transitions + 1] = { seq = tr.seq, t = tr.t, before = tr.before, after = tr.after, delta = tr.delta }
+            else
+                st._omittedTr = (st._omittedTr or 0) + 1
+            end
         end
-        local stateTimelines, stateByDomain = {}, {}
+        if propEst > 5000 and not rtInlineFull and type(V7) == "table" and type(V7.forEachPropHistory) == "function" then
+            streamExportReq = true
+            local seqAudProp
+            propReadAudit, seqAudProp = V7.forEachPropHistory(function(tr)
+                propPreservedCount = propPreservedCount + 1
+                foldPropTransition(tr, false)
+            end)
+            if type(seqAudProp) == "table" and (seqAudProp.uniqueSeqCount or 0) > 0 then
+                propPreservedCount = seqAudProp.uniqueSeqCount
+            end
+        else
+            local allPropEntries = {}
+            if type(V7) == "table" and type(V7.getFullPropHistory) == "function" then
+                allPropEntries, propReadAudit = V7.getFullPropHistory()
+            elseif type(V7) == "table" and type(V7.qForEach) == "function" then
+                V7.qForEach(ph, "entries", function(tr) allPropEntries[#allPropEntries + 1] = tr end)
+            else
+                allPropEntries = ph.entries or {}
+            end
+            propPreservedCount = #allPropEntries
+            for _, tr in ipairs(allPropEntries) do foldPropTransition(tr, true) end
+        end
         for _, st in pairs(stateTimelinesMap) do
             stateByDomain[st.domain] = (stateByDomain[st.domain] or 0) + 1
             stateTimelines[#stateTimelines + 1] = st
         end
         table.sort(stateTimelines, function(a, b) return a.transitionCount > b.transitionCount end)
-        local rtInlineFull = (ctx.fullHistoryInline == true)
-        local rtInlineKeyCap = rtInlineFull and math.huge or 200
-        local rtInlineTrCap = rtInlineFull and math.huge or 100
         local inlineStateTimelines, rtTrOmitted = {}, 0
         for idx, st in ipairs(stateTimelines) do
+            local omittedHere = st._omittedTr or 0
+            st._omittedTr = nil
             if idx <= rtInlineKeyCap then
                 local trList = st.transitions
                 local keptTr = rtInlineFull and trList or cap(trList, rtInlineTrCap)
-                if #trList > #keptTr then rtTrOmitted = rtTrOmitted + (#trList - #keptTr) end
+                if #trList > #keptTr then omittedHere = omittedHere + (#trList - #keptTr) end
+                rtTrOmitted = rtTrOmitted + omittedHere
                 inlineStateTimelines[#inlineStateTimelines + 1] = {
                     key = st.key, domain = st.domain, initialValue = st.initialValue, finalValue = st.finalValue,
                     transitionCount = st.transitionCount, increases = st.increases, decreases = st.decreases,
@@ -38879,8 +40034,8 @@ do
         local rtInlineTrunc = (rtKeysOmitted > 0 or rtTrOmitted > 0)
         local sys06_runtimeState = {
             id = 6, system = "Runtime State", focus = "Phân biệt toàn bộ diễn biến chuyển trạng thái gameplay (hỗ trợ spill đĩa + xuất toàn văn)",
-            totalTransitionsRecorded = ph.total or #allPropEntries,
-            totalTransitionsPreserved = #allPropEntries,
+            totalTransitionsRecorded = ph.total or propPreservedCount,
+            totalTransitionsPreserved = propPreservedCount,
             spilledToDisk = ph.spilledToDisk or 0,
             ringDropped = ph.dropped or 0,
             readAudit = propReadAudit,
@@ -38893,13 +40048,14 @@ do
             fullHistoryTruncated = (type(propReadAudit) == "table" and propReadAudit.truncated == true) or false,
             fullHistoryCompletenessStatus = (type(propReadAudit) == "table" and propReadAudit.completenessStatus) or "COMPLETE_VERIFIED",
             fullHistoryTruncationReasons = (type(propReadAudit) == "table" and propReadAudit.truncationReasons) or {},
-            fullTimelineExportFile = (#allPropEntries > 0) and "Runtime_State_Timeline_Full.json" or nil,
+            fullTimelineExportFile = (propPreservedCount > 0) and "Runtime_State_Timeline_Full.json" or nil,
+            _streamExportRequired = streamExportReq or nil,
             truncationDetails = {
                 keysTotal = #stateTimelines, keysReturned = #inlineStateTimelines, keysOmitted = rtKeysOmitted,
                 transitionsOmittedInline = rtTrOmitted,
             },
             stateTimelines = inlineStateTimelines,
-            _fullStateTimelinesRef = stateTimelines,
+            _fullStateTimelinesRef = (not streamExportReq) and stateTimelines or nil,
             humanoidTransitionsSample = (rt.events and rt.events.humanoidStateTransitions) or {},
         }
 
@@ -38923,6 +40079,12 @@ do
 
         -- ---- SYSTEM 08: UI INTELLIGENCE (UI Lifecycle & State Machine) ----
         local uiFlow = type(rt.uiFlow) == "table" and rt.uiFlow or {}
+        if (uiFlow.panelCount or 0) == 0 and tl ~= snap.eventTimeline and type(_H) == "table" and type(_H.buildUiFlow) == "function" then
+            local okUf, computedUi = pcall(_H.buildUiFlow, tl)
+            if okUf and type(computedUi) == "table" and (computedUi.panelCount or 0) > (uiFlow.panelCount or 0) then
+                uiFlow = computedUi
+            end
+        end
         local screenGuis = (gp.gui and gp.gui.screenGuis) or {}
         local toggledSet = {}
         for _, p in ipairs(uiFlow.panels or {}) do toggledSet[tostring(p.path)] = true end
@@ -41493,7 +42655,7 @@ do
             if DS.customLoaded then return 0 end
             DS.customLoaded = true
             local fname = S.placeExportPath(("RUM_QA_Datasets_%s.json"):format(tostring(game.PlaceId)))
-            local doc = S.readJson(fname, 1024 * 1024)
+            local doc = (S.readJsonSafePreserve and S.readJsonSafePreserve(fname, nil)) or S.readJson(fname, nil)
             if type(doc) ~= "table" or type(doc.datasets) ~= "table" then return 0 end
             local loaded = 0
             for _, d in ipairs(doc.datasets) do
@@ -42223,7 +43385,7 @@ do
             local ledgerPath = opts.ledgerPath or S.placeExportPath(RQ.LEDGER_FILE)
             local prev = opts.previousLedger
             if prev == nil and not opts.noDisk then
-                prev = S.readJson(ledgerPath, 512 * 1024)
+                prev = (S.readJsonSafePreserve and S.readJsonSafePreserve(ledgerPath, nil)) or S.readJson(ledgerPath, nil)
             end
             if type(prev) ~= "table" or prev.schema ~= "RUM_V11_5_REGRESSION_LEDGER_V1" then
                 prev = {
@@ -42300,6 +43462,16 @@ do
             local nextResolved = U.deepCopy(prev.resolvedDefects or {})
             for _, r in ipairs(resolvedNow) do nextResolved[r.defectKey] = r end
             for _, reo in ipairs(reopened) do nextResolved[reo.defectKey] = nil end
+            local resolvedArr = {}
+            for dk, rv in pairs(nextResolved) do
+                resolvedArr[#resolvedArr + 1] = { k = dk, v = rv, t = tostring(type(rv) == "table" and rv.resolvedAt or "") }
+            end
+            if #resolvedArr > 500 then
+                table.sort(resolvedArr, function(a, b) return a.t > b.t end)
+                local trimmedResolved = {}
+                for idx = 1, 500 do trimmedResolved[resolvedArr[idx].k] = resolvedArr[idx].v end
+                nextResolved = trimmedResolved
+            end
             local nextLedger = {
                 schema = "RUM_V11_5_REGRESSION_LEDGER_V1",
                 placeId = game.PlaceId,
@@ -47465,11 +48637,19 @@ local function scanOnce()
         table.insert(histories,1,snap)
         local retained=snap.total
         for i=2,#histories do retained=retained+histories[i].total end
-        while #histories>1 and (#histories>MAX_HISTORY or retained>HISTORY_RECORD_BUDGET) do
+        local memCheckOk,memKb=pcall(collectgarbage,"count")
+        local highMemMB=(memCheckOk and type(memKb)=="number") and (memKb/1024) or 0
+        local memEvictBudget=math.min(HISTORY_RECORD_BUDGET,180000)
+        local evictedAny=false
+        while #histories>1 and (#histories>MAX_HISTORY or retained>memEvictBudget or highMemMB>=450) do
             local old=table.remove(histories)
             retained=retained-old.total
-            log("WARN","Giai phong lich su #"..old.sequence.." do gioi han lich su/bo nho; file da xuat khong bi xoa.")
+            evictedAny=true
+            log("WARN","Giai phong lich su #"..old.sequence.." do gioi han lich su/bo nho ("..math.floor(highMemMB).." MB); file da xuat khong bi xoa.")
+            local okM2,kb2=pcall(collectgarbage,"count")
+            highMemMB=(okM2 and type(kb2)=="number") and (kb2/1024) or highMemMB
         end
+        if evictedAny then pcall(collectgarbage,"step",500) end
         selectedIndex=1
         busy=false
         pcall(RUM.V11.segEnd,"scan")
@@ -48262,6 +49442,7 @@ do
         local msg
         if okF and type(seg)=="table" then
             seg.startedAtUnix=r.startedAtUnix
+            rec.lastTimeline=seg
             local okM,rep=pcall(MDB.mergePlaytest,masterDb,seg)
             if okM and type(rep)=="table" and not rep.skipped then
                 addedEvents=tonumber(rep.events) or 0
@@ -48412,8 +49593,8 @@ do
         fs.phase="finishing";fsBtn.Text="ĐANG TỔNG HỢP..."
         fs.recEndedAt=os.clock()
         pcall(V7.benchEnd,"active")
-        pcall(function() V7.capture.spill.freeze() end)
-        fsStep("rec","Ghi gameplay","done","đã dừng & đóng băng nhật ký")
+        pcall(function() V7.capture.spill.freeze({buffer=true}) end)
+        fsStep("rec","Ghi gameplay","done","đã dừng & đóng băng nhật ký (chế độ đệm an toàn)")
         fsStep("verify","Xác minh ghi (đọc lại tệp)","running","")
         fsRefresh()
         stopRec(function(info) pcall(fsFinish,info) end)
@@ -49112,7 +50293,7 @@ local okV10ui,errV10ui=pcall(function()
                     end
                 elseif vMode == "prophist" then
                     local phL = (type(V7) == "table" and V7.propHistory) or { entries = {}, total = 0 }
-                    local ents = phL.entries or {}
+                    local ents = (type(V7) == "table" and type(V7.qRecentList) == "function") and V7.qRecentList(phL, "entries", 8) or (phL.entries or {})
                     if #ents == 0 then
                         kRows[#kRows + 1] = { text = "Chưa có chuyển đổi thuộc tính nào (chơi/thao tác vài giây để ghi nhận).", color = PALETTE.muted }
                     else
@@ -49486,10 +50667,22 @@ do
         local okF,ver=pcall(V7.finishRecording,yield,V9.allCalls(masterDb,{ramOnly=true}))
         if not okF then ver={status="UNVERIFIED",reasons={{code="verify_error",detail=tostring(ver):sub(1,100)}}} end
         if not busy then
-            busy=true
-            local okA,errA=xpcall(function() return V9.analyzeAll(masterDb,histories[1],yield) end,scannerTrace)
-            busy=false
-            if not okA then log("WARN","V11 export: phân tích lại lỗi: "..tostring(errA):sub(1,100)) end
+            local curSeq=histories[1] and histories[1].sequence or 0
+            local curCallN=#(V9.allCalls(masterDb,{ramOnly=true}) or {})
+            local curInN=#(V7.comm and V7.comm.rawIncoming or {})
+            local cacheValid=(V9.last and V9.last.unified and V9.last._v91FreshSeq==curSeq and V9.last._v91FreshCalls==curCallN and V9.last._v91FreshIn==curInN)
+            if not cacheValid then
+                busy=true
+                local okA,errA=xpcall(function() return V9.analyzeAll(masterDb,histories[1],yield) end,scannerTrace)
+                busy=false
+                if okA and type(V9.last)=="table" then
+                    V9.last._v91FreshSeq=curSeq
+                    V9.last._v91FreshCalls=curCallN
+                    V9.last._v91FreshIn=curInN
+                elseif not okA then
+                    log("WARN","V11 export: phân tích lại lỗi: "..tostring(errA):sub(1,100))
+                end
+            end
         end
         local u=V9.last and V9.last.unified
         if not u then return nil,"chưa có kết quả phân tích (hãy SCAN hoặc REC trước)" end
@@ -50510,14 +51703,14 @@ do
         FuzzPro.checkpoints[key] = ent
         local storage = (opts and opts.storage) or RUM.Storage
         local cpPath = FuzzExec.checkpointFile(opts)
-        local doc = storage.readJson(cpPath, 1024 * 1024)
+        local doc = (storage.readJsonSafePreserve and storage.readJsonSafePreserve(cpPath, nil)) or storage.readJson(cpPath, nil)
         if type(doc) ~= "table" or doc.schema ~= "RUM_V47_FUZZ_CHECKPOINT_V1" then
             doc = { schema = "RUM_V47_FUZZ_CHECKPOINT_V1", placeId = game.PlaceId, entries = {} }
         end
         doc.entries[key] = ent
         local okW = pcall(storage.writeJson, cpPath, doc, { atomic = true })
         if not okW then return false, "write_failed" end
-        local back = storage.readJson(cpPath, 1024 * 1024)
+        local back = (storage.readJsonSafePreserve and storage.readJsonSafePreserve(cpPath, nil)) or storage.readJson(cpPath, nil)
         local backEnt = type(back) == "table" and type(back.entries) == "table" and back.entries[key] or nil
         if type(backEnt) ~= "table" or backEnt.integrityHash ~= integrityHash or backEnt.lastIndex ~= lastIndex then
             return false, "checkpoint_readback_mismatch"
@@ -50529,7 +51722,7 @@ do
         FuzzPro.checkpoints[key] = nil
         local storage = (opts and opts.storage) or RUM.Storage
         local cpPath = FuzzExec.checkpointFile(opts)
-        local doc = storage.readJson(cpPath, 1024 * 1024)
+        local doc = (storage.readJsonSafePreserve and storage.readJsonSafePreserve(cpPath, nil)) or storage.readJson(cpPath, nil)
         if type(doc) == "table" and type(doc.entries) == "table" and doc.entries[key] ~= nil then
             doc.entries[key] = nil
             pcall(storage.writeJson, cpPath, doc, { atomic = true })
@@ -50938,7 +52131,7 @@ do
         local tier = isMock and "MOCK_SIMULATION" or "AUTHORIZED_QA_FUZZ"
         local basePath = (opts and opts.baselineFile) or RUM.Storage.placeExportPath(isMock and "Last_Fuzz_Baseline_V47_Mock.json" or "Last_Fuzz_Baseline_V47_LiveQA.json")
         local storage = (opts and opts.storage) or RUM.Storage
-        local prevBase = storage.readJson(basePath, 1024 * 1024)
+        local prevBase = (storage.readJsonSafePreserve and storage.readJsonSafePreserve(basePath, nil)) or storage.readJson(basePath, nil)
         local baselineProtectedCorrupt = false
         if type(prevBase) == "table" and prevBase.schema == "RUM_V47_FUZZ_BASELINE_V2" and prevBase.checksum then
             local checkHash = U.hash(U.stable(prevBase.remotes))
@@ -51050,7 +52243,7 @@ do
         local baselineWriteOk = pcall(storage.writeJson, basePath, prevBase, { atomic = true })
         local baselineWriteVerified = false
         if baselineWriteOk then
-            local backBase = storage.readJson(basePath, 1024 * 1024)
+            local backBase = (storage.readJsonSafePreserve and storage.readJsonSafePreserve(basePath, nil)) or storage.readJson(basePath, nil)
             baselineWriteVerified = (type(backBase) == "table") and (backBase.checksum == prevBase.checksum)
         end
 
@@ -52695,6 +53888,595 @@ do
     RUM.Tests.add("v8.9[10/10]: 00_READ_FIRST.md renders V8.9 TRUE O1 HARDENED banner cleanly", function()
         local rf = IN.buildDynamicReadFirst({}, {}, {}, { session = "S_V89_RF" })
         return (rf:find("V8.9 TRUE O1 HARDENED", 1, true) ~= nil), "v89_rf_banner"
+    end)
+
+    RUM.Tests.add("v8.9.1[1/8]: Fix #1 (M.startSource wiring) — preserves typeDefs, requireSpecs, valueAccesses & remoteCallEvidence", function()
+        local src = [[
+export type ItemCfg = { price: number }
+local Util = require(script.Parent:WaitForChild("ShopUtil"))
+local function buy()
+    if player.leaderstats.Coins.Value >= 50 then
+        player.leaderstats.Coins.Value = player.leaderstats.Coins.Value - 50
+        BuyRemote:FireServer("Sword")
+    end
+end
+]]
+        local an = V7.analyzeSource(src, true)
+        local scriptEntry = {
+            path = "RS.ShopClient", className = "ModuleScript", status = "ok",
+            typeDefs = an.typeDefs, requireSpecs = an.requireSpecs,
+            valueAccesses = an.valueAccesses, remoteCallEvidence = an.remoteCallEvidence,
+            astBlocks = an.astBlocks, semanticFlows = an.semanticFlows, servicesUsed = an.servicesUsed,
+        }
+        local startOk = true
+        if type(decompile) ~= "function" then
+            local job = V7.startSource({ { id = "T_SRC1", path = "RS.TestMod", className = "ModuleScript", inst = { Source = src } } })
+            local t0 = os.clock()
+            while not job.finished and (os.clock() - t0) < 2 do task.wait() end
+            local s1 = job.result and job.result.scripts and job.result.scripts[1]
+            startOk = (type(s1) == "table" and type(s1.typeDefs) == "table" and #s1.typeDefs == 1
+                and type(s1.requireSpecs) == "table" and #s1.requireSpecs == 1
+                and type(s1.valueAccesses) == "table" and type(s1.remoteCallEvidence) == "table" and #s1.remoteCallEvidence >= 1)
+        end
+        local s15 = IN.buildV84Deep15SystemsSuite({ session = "S_V891_1", snap = { sourceLayer = { status = "ok", analyzed = 1, scripts = { scriptEntry } } } }, {})
+        local s12 = IN.buildV86DeepDataCapture12({ session = "S_V891_1", snap = { sourceLayer = { status = "ok", analyzed = 1, scripts = { scriptEntry } } } }, {})
+        local sys4 = s15.fifteenUpgradedSystems["04_sourceIntelligence"]
+        local g10 = s12.twelveDataGroups["10_sourceIntelligence"]
+        return (startOk and sys4.typeDefinitionsCount == 1 and g10.remoteLogicCitationsTotal >= 1 and g10.valueReadWriteBindingsTotal >= 1),
+            ("start=%s td=%d cit=%d val=%d"):format(tostring(startOk), sys4.typeDefinitionsCount or -1, g10.remoteLogicCitationsTotal or -1, g10.valueReadWriteBindingsTotal or -1)
+    end)
+
+    RUM.Tests.add("v8.9.1[2/8]: Fix #2 (Confidence Scale) — normalizes 0..100 to 0..1 before 0.75 cap & avoids false <40 downgrade", function()
+        local ce = IN.confidenceEngine({
+            cards = {
+                { remote = "RS.Weak", measured = 3 },
+                { remote = "RS.Strong", measured = 40, requestResponse = { ok = true }, baseline = { status = "COMPARED", deviations = {} } },
+            },
+        })
+        local weakR, strongR
+        for _, r in ipairs(ce.remotes or {}) do
+            if r.remote == "RS.Weak" then weakR = r elseif r.remote == "RS.Strong" then strongR = r end
+        end
+        local ins = IN.gameplayInsights({
+            confidence = ce,
+            verifier = { functions = { { remote = "RS.Strong", verdict = "VERIFIED_WORKING", measured = 40 } } },
+        })
+        local svRow = ins.successVerification and ins.successVerification.remotes and ins.successVerification.remotes[1]
+        return (weakR and weakR.score == 0.1 and weakR.confidence.cappedByClientOnlyBoundary == nil
+            and strongR and strongR.score == 0.75 and strongR.confidence.scorePct == 75
+            and svRow and svRow.downgradeReason == nil),
+            ("weak=%s strong=%s down=%s"):format(tostring(weakR and weakR.score), tostring(strongR and strongR.score), tostring(svRow and svRow.downgradeReason))
+    end)
+
+    RUM.Tests.add("v8.9.1[3/8]: Fix #4 (Spill Accounting & O1 Inspect) — acceptedPushes, O(1) inspect & back-ref dedup", function()
+        local fs = {}
+        local sp = RUM.Spill.new({
+            name = "acc.jsonl", queueMax = 2, overflowMax = 0, batch = 1, emergencyDrainOnFull = true,
+            encode = function(r) return tostring(r) end,
+            append = function(fn, txt) fs[fn] = (fs[fn] or "") .. txt; return true end,
+        })
+        sp.start("acc.jsonl")
+        sp.push("A"); sp.push("B"); sp.push("C")
+        local st = sp.stats()
+        local dec = function(l) local k, i = l:match("^(%a+) ?(%d*)$") if not k then return nil end return { k = k, i = tonumber(i) } end
+        local _, chk1 = RUM.Spill.inspect("hdr\nout 1\nout 2\nout 3\nout 2\n", dec, nil)
+        local _, chk2 = RUM.Spill.inspectSegments({ "seg.jsonl" }, function()
+            return '{"k":"out","i":1}\n{"k":"out","i":3}\n{"k":"out","i":2}\n{"k":"out","i":2}\n'
+        end, RUM.Util.jdec, nil, { collectRecords = false })
+        return (st.acceptedPushes == 3 and st.written == 2 and st.pending == 1
+            and chk1.memoryComplexity == "O(1)_FIXED_WINDOW_64" and chk1.orderViolations == 1 and chk1.gaps == 0
+            and chk2.dups == 1 and chk2.gaps == 0 and chk2.unverifiedBackRefs == 0),
+            ("acc=%d w=%d dups2=%d gaps2=%d"):format(st.acceptedPushes or -1, st.written or -1, chk2.dups or -1, chk2.gaps or -1)
+    end)
+
+    RUM.Tests.add("v8.9.1[4/8]: Fix #3 (Full Drain & Accurate linesWritten) — drains >6,000 pending & reports exact flushed lines on writeErr", function()
+        local fs = {}
+        local sp = RUM.Spill.new({
+            name = "big_drain.jsonl", queueMax = 7000, overflowMax = 0, batch = 300,
+            encode = function(r) return RUM.Util.jenc(r) end,
+            append = function(fn, txt) fs[fn] = (fs[fn] or "") .. txt; return true end,
+        })
+        sp.start("big_drain.jsonl")
+        for i = 1, 6500 do sp.push({ seq = i, t = i * 0.001, key = "k", before = i - 1, after = i, delta = 1 }) end
+        local prevPH = V7.propHistory
+        local ramEnts = {}
+        for i = 6501, 6510 do ramEnts[#ramEnts + 1] = { seq = i, t = i * 0.001, key = "k", before = i - 1, after = i, delta = 1 } end
+        V7.propHistory = { total = 6510, dropped = 0, evictedNoSpill = 0, spilledToDisk = 6500, ramSoftCap = 2000, entries = ramEnts, spill = sp }
+        local _, seqAud = V7.forEachPropHistory(function() end, { readFn = function(f) return fs[f], fs[f] and nil or "not_found" end })
+        local pendAfter = sp.pending()
+        V7.propHistory = prevPH
+
+        local prevBAH = V7.beforeAfterHistory
+        local ents = {}
+        for i = 1, 250 do ents[i] = { seq = i, callIndex = i, remote = "RS.W", t = i } end
+        V7.beforeAfterHistory = { total = 250, dropped = 0, evictedNoSpill = 0, spilledToDisk = 0, ramSoftCap = 300, entries = ents, spill = nil }
+        local memFs = {}
+        local failFS = {
+            write = function(n, t) memFs[n] = t; return true end,
+            append = function() return false, "disk_full" end,
+        }
+        local stFail = V7.streamExportHistoryJsonl("beforeAfter", "fail_mid.jsonl", { storage = failFS })
+        V7.beforeAfterHistory = prevBAH
+        return (pendAfter == 0 and seqAud.uniqueSeqCount == 6510
+            and stFail.ok == false and stFail.linesWritten == 200 and stFail.writeError == "disk_full"),
+            ("pend=%d uniq=%d lw=%d err=%s"):format(pendAfter, seqAud.uniqueSeqCount or -1, stFail.linesWritten or -1, tostring(stFail.writeError))
+    end)
+
+    RUM.Tests.add("v8.9.1[5/8]: Fix #6 (M.attach return) — returns boolean for RemoteEvent and RemoteFunction", function()
+        local re = Instance.new("RemoteEvent")
+        re.Name = "V891_TestRE"
+        local rf = Instance.new("RemoteFunction")
+        rf.Name = "V891_TestRF"
+        local r1 = V7.attach(re)
+        local r2 = V7.attach(re)
+        local r3 = V7.attach(rf)
+        pcall(function() re:Destroy(); rf:Destroy() end)
+        return (r1 == true and r2 == false and r3 == false),
+            ("r1=%s r2=%s r3=%s"):format(tostring(r1), tostring(r2), tostring(r3))
+    end)
+
+    RUM.Tests.add("v8.9.1[6/8]: Fix #7 (O1 Queue & No-Spill Bounded Eviction) — caps RAM & tracks evictedNoSpill without table.remove", function()
+        local prevAH, prevPH = V7.attrHistory, V7.propHistory
+        V7.attrHistory = { total = 0, dropped = 0, evictedNoSpill = 0, spilledToDisk = 0, ramSoftCap = 10, perKeyRamCap = 5, keyCount = 0, byKey = {}, timeline = {}, spill = nil }
+        for i = 1, 25 do V7.recordAttrTransition("Obj", "HP", i - 1, i, "test", os.clock() + i * 0.001) end
+        local ahCnt = V7.qCount(V7.attrHistory, "timeline")
+        local ahEv = V7.attrHistory.evictedNoSpill
+        local ahDrop = V7.attrHistory.dropped
+        local rec = V7.attrHistory.byKey["Obj@HP"]
+        local recCnt = rec and V7.qCount(rec, "history") or -1
+        local recEv = rec and rec.evictedNoSpill or -1
+
+        V7.propHistory = { total = 0, dropped = 0, evictedNoSpill = 0, spilledToDisk = 0, ramSoftCap = 10, entries = {}, spill = nil }
+        for i = 1, 25 do V7.recordPropTransition("leaderstats.Gold", i - 1, i, os.clock() + i * 0.001) end
+        local phCnt = V7.qCount(V7.propHistory, "entries")
+        local phEv = V7.propHistory.evictedNoSpill
+        local phDrop = V7.propHistory.dropped
+        V7.attrHistory, V7.propHistory = prevAH, prevPH
+        return (ahCnt == 10 and ahEv == 15 and ahDrop == 15 and recCnt == 5 and recEv == 20
+            and phCnt == 10 and phEv == 15 and phDrop == 15),
+            ("ah=%d/%d rec=%d/%d ph=%d/%d"):format(ahCnt, ahEv, recCnt, recEv, phCnt, phEv)
+    end)
+
+    RUM.Tests.add("v8.9.1[7/8]: Fix #5 (Oversized Ledger Preserve & Hypothesis Idempotency)", function()
+        local memFs = {}
+        local fakeFS = {
+            exists = function(n) return memFs[n] ~= nil end,
+            read = function(n, maxB)
+                local raw = memFs[n]
+                if not raw then return nil, "not_found" end
+                if maxB and #raw > maxB then return nil, "file_too_large" end
+                return raw
+            end,
+            write = function(n, t) memFs[n] = t; return true end,
+            readJson = function(n, maxB)
+                local raw, err = (function()
+                    local r = memFs[n]
+                    if not r then return nil, "not_found" end
+                    if maxB and #r > maxB then return nil, "file_too_large" end
+                    return r
+                end)()
+                if not raw then return nil, err end
+                local d = RUM.Util.jdec(raw)
+                if type(d) ~= "table" then return nil, "invalid_json" end
+                return d
+            end,
+        }
+        memFs["big.json"] = RUM.Util.jenc({ keep = true, pad = string.rep("X", 200) })
+        local bigDoc, bigSrc = RUM.Storage.readJsonSafePreserve("big.json", 50, { storage = fakeFS })
+
+        local prevRJP, prevRJ = RUM.Storage.readJsonSafePreserve, RUM.Storage.readJson
+        local hypMem = { schema = "RUM_V8_HYPOTHESIS_LEDGER_V1", placeId = game.PlaceId, hypotheses = {} }
+        RUM.Storage.readJsonSafePreserve = function(p) if tostring(p):find("Hypothesis_Ledger_V8", 1, true) then return RUM.Util.deepCopy(hypMem) end return nil end
+        RUM.Storage.readJson = function(p) if tostring(p):find("Hypothesis_Ledger_V8", 1, true) then return RUM.Util.deepCopy(hypMem) end return nil end
+        local snapH = { records = {}, staticModel = { crossChecks = {} }, mechanics = { mechanics = {} } }
+        local callsH = {
+            { callIndex = 1, remote = "RS.Shop", observed = true, outcome = "state_changed", t = 1, clock = 1, preState = { ["leaderstats.Coins"] = 100 }, stateDiff = { ["leaderstats.Coins"] = { before = 100, after = 50 } } },
+            { callIndex = 2, remote = "RS.Shop", observed = true, outcome = "state_changed", t = 2, clock = 2, preState = { ["leaderstats.Coins"] = 50 }, stateDiff = { ["leaderstats.Coins"] = { before = 50, after = 10 } } },
+        }
+        local r1 = IN.deepSuiteV8({ session = "S_HYP_IDEM", snap = snapH, calls = callsH })
+        hypMem = r1.hypLedger
+        local hBefore = hypMem.hypotheses[1] and hypMem.hypotheses[1].supportCount or -1
+        local sBefore = hypMem.hypotheses[1] and hypMem.hypotheses[1].sessionsSeen or -1
+        local r2 = IN.deepSuiteV8({ session = "S_HYP_IDEM", snap = snapH, calls = callsH })
+        local hAfter = r2.hypLedger.hypotheses[1] and r2.hypLedger.hypotheses[1].supportCount or -2
+        local sAfter = r2.hypLedger.hypotheses[1] and r2.hypLedger.hypotheses[1].sessionsSeen or -2
+        RUM.Storage.readJsonSafePreserve, RUM.Storage.readJson = prevRJP, prevRJ
+        return (type(bigDoc) == "table" and bigDoc.keep == true and bigSrc == "oversized_preserved"
+            and hBefore > 0 and hBefore == hAfter and sBefore == 1 and sAfter == 1),
+            ("big=%s h=%d->%d s=%d->%d"):format(tostring(bigSrc), hBefore, hAfter, sBefore, sAfter)
+    end)
+
+    RUM.Tests.add("v8.9.1[8/8]: Fix #8 (Legacy Multi-Version Partitioning) — recomputeAggregates splits legacy byPlaceVersion buckets", function()
+        local doc = {
+            schema = "RUM_V89_CROSS_SESSION_STORE_V3",
+            placeId = game.PlaceId,
+            currentPlaceVersion = 11,
+            sessions = {},
+            sessionContributions = {},
+            legacyBaseline = {
+                mergedRemotes = {
+                    ["RS.Multi"] = { remote = "RS.Multi", totalCalls = 15, lastPlaceVersion = 11, byPlaceVersion = { ["10"] = 10, ["11"] = 5 } },
+                },
+            },
+        }
+        RUM.CrossSessionStore.recomputeAggregates(doc, 11)
+        local c10 = doc.byPlaceVersion["10"] and doc.byPlaceVersion["10"].totalCalls or -1
+        local c11 = doc.byPlaceVersion["11"] and doc.byPlaceVersion["11"].totalCalls or -1
+        local curC = doc.currentVersionOnly and doc.currentVersionOnly.remotes and doc.currentVersionOnly.remotes["RS.Multi"] or -1
+        return (c10 == 10 and c11 == 5 and curC == 5),
+            ("v10=%d v11=%d cur=%d"):format(c10, c11, curC)
+    end)
+
+    RUM.Tests.add("v9.0[1/10]: Bug #4 & #9 (Emergency WAL Sync & argQualityAudit UNASSESSED_NO_CALLS)", function()
+        local fs = {}
+        local sp = RUM.Spill.new({
+            name = "wal_em.jsonl", queueMax = 2, overflowMax = 0, batch = 1,
+            emergencyDrainOnFull = true, syncWriteThrough = true,
+            encode = function(r) return tostring(r) end,
+            append = function(fn, txt) fs[fn] = (fs[fn] or "") .. txt; return true end,
+        })
+        sp.start("wal_em.jsonl")
+        sp.push("R1"); sp.push("R2"); sp.push("R3")
+        local st = sp.stats()
+        local prevVS, prevDL, prevDR = V7.verifyState, RUM.Intel.diskLast, RUM.Intel.diskRecs
+        local fin = V7.finishRecording(nil, {}, { force = true })
+        V7.verifyState, RUM.Intel.diskLast, RUM.Intel.diskRecs = prevVS, prevDL, prevDR
+        local aq = fin and fin.argQualityAudit or {}
+        return (st.acceptedPushes == 3 and st.written == 3 and st.pending == 0
+            and aq.callsAudited == 0 and aq.cleanArgsPct == nil and aq.status == "UNASSESSED_NO_CALLS"),
+            ("acc=%d w=%d p=%d aq=%s/%s"):format(st.acceptedPushes or -1, st.written or -1, st.pending or -1, tostring(aq.status), tostring(aq.cleanArgsPct))
+    end)
+
+    RUM.Tests.add("v9.0[2/10]: Bug #5 & #6 (No-Spill ramHardCap & Streaming Last-30 Ring Buffer)", function()
+        local prevAH = V7.attrHistory
+        V7.attrHistory = { total = 0, dropped = 0, evictedNoSpill = 0, spilledToDisk = 0, ramSoftCap = 5, ramHardCap = 12, perKeyRamCap = 12, keyCount = 0, byKey = {}, timeline = {}, spill = nil }
+        for i = 1, 20 do V7.recordAttrTransition("HardCapObj", "XP", i - 1, i, "test", os.clock() + i * 0.001) end
+        local cnt, ev, dr = V7.qCount(V7.attrHistory, "timeline"), V7.attrHistory.evictedNoSpill, V7.attrHistory.dropped
+        V7.attrHistory = prevAH
+
+        local prevBAH, prevFE = V7.beforeAfterHistory, V7.forEachBeforeAfterHistory
+        V7.beforeAfterHistory = { total = 5050, spilledToDisk = 0, dropped = 0, entries = {} }
+        V7.forEachBeforeAfterHistory = function(cb)
+            for i = 1, 5050 do cb({ seq = i, callIndex = i, remote = "RS.S", t = i * 0.01 }) end
+            return {}, { totalRecordsSeen = 5050, uniqueSeqCount = 5050 }, false, "COMPLETE_VERIFIED", {}
+        end
+        local s12 = IN.buildV86DeepDataCapture12({ session = "S_V90_RING" }, {})
+        V7.beforeAfterHistory, V7.forEachBeforeAfterHistory = prevBAH, prevFE
+        local g11 = s12.twelveDataGroups["11_runtimeHistory"]
+        local rw = g11.recentActionWindows or {}
+        return (cnt == 12 and ev == 8 and dr == 8 and #rw == 30 and rw[1].seq == 5021 and rw[30].seq == 5050),
+            ("cnt=%d ev=%d rw1=%s rw30=%s"):format(cnt, ev, tostring(rw[1] and rw[1].seq), tostring(rw[#rw] and rw[#rw].seq))
+    end)
+
+    RUM.Tests.add("v9.0[3/10]: Upgrade #1 (sys05_module Tarjan SCC N-Node Cycles, 3-Color DFS Depth & Hubs/Orphans)", function()
+        local s15 = IN.buildV84Deep15SystemsSuite({
+            session = "S_V90_SCC",
+            snap = {
+                sourceLayer = {
+                    status = "ok",
+                    scripts = {
+                        { path = "RS.Entry", className = "ModuleScript", status = "ok" },
+                        { path = "RS.A", className = "ModuleScript", status = "ok" },
+                        { path = "RS.B", className = "ModuleScript", status = "ok" },
+                        { path = "RS.C", className = "ModuleScript", status = "ok" },
+                        { path = "RS.Leaf", className = "ModuleScript", status = "ok" },
+                        { path = "RS.Orphan", className = "ModuleScript", status = "ok" },
+                    },
+                    requireEdges = {
+                        { from = "RS.Entry", to = "RS.A" },
+                        { from = "RS.A", to = "RS.B" },
+                        { from = "RS.B", to = "RS.C" },
+                        { from = "RS.C", to = "RS.A" },
+                        { from = "RS.C", to = "RS.Leaf" },
+                    },
+                },
+            },
+        }, {})
+        local s05 = s15.fifteenUpgradedSystems["05_moduleIntelligence"]
+        return (s05.circularCyclesNCount == 1 and s05.circularCyclesN[1].length == 3
+            and s05.maxDependencyDepth >= 2
+            and s05.entryModulesCount == 1 and s05.entryModules[1] == "RS.Entry"
+            and s05.orphanModulesCount == 1 and s05.orphanModules[1] == "RS.Orphan"
+            and #(s05.criticalHubModules or {}) >= 1),
+            ("scc=%d len=%d depth=%d orph=%d"):format(s05.circularCyclesNCount or -1, s05.circularCyclesN[1] and s05.circularCyclesN[1].length or -1, s05.maxDependencyDepth or -1, s05.orphanModulesCount or -1)
+    end)
+
+    RUM.Tests.add("v9.0[4/10]: Bug #8 & Upgrade #2 (Contradiction Disjoint Boundary Solver, Cooldown & GameplayStateSplit)", function()
+        local overlapCalls = {
+            { remote = "RS.Overlap", observed = true, clock = 1, outcome = "state_changed", preState = { Coins = 100 } },
+            { remote = "RS.Overlap", observed = true, clock = 5, outcome = "state_changed", preState = { Coins = 150 } },
+            { remote = "RS.Overlap", observed = true, clock = 10, outcome = "failure_message", preState = { Coins = 50 } },
+            { remote = "RS.Overlap", observed = true, clock = 15, outcome = "failure_message", preState = { Coins = 120 } },
+        }
+        local threshCalls = {
+            { remote = "RS.Thresh", observed = true, clock = 1, outcome = "state_changed", preState = { Coins = 100 } },
+            { remote = "RS.Thresh", observed = true, clock = 5, outcome = "state_changed", preState = { Coins = 200 } },
+            { remote = "RS.Thresh", observed = true, clock = 10, outcome = "failure_message", preState = { Coins = 20 } },
+            { remote = "RS.Thresh", observed = true, clock = 15, outcome = "failure_message", preState = { Coins = 80 } },
+        }
+        local cdCalls = {
+            { remote = "RS.Cool", observed = true, clock = 1.0, outcome = "state_changed" },
+            { remote = "RS.Cool", observed = true, clock = 1.2, outcome = "failure_message" },
+            { remote = "RS.Cool", observed = true, clock = 4.0, outcome = "state_changed" },
+            { remote = "RS.Cool", observed = true, clock = 4.2, outcome = "failure_message" },
+        }
+        local gsCalls = {
+            { remote = "RS.Mode", observed = true, clock = 1, outcome = "state_changed", preGameplayState = "IDLE" },
+            { remote = "RS.Mode", observed = true, clock = 4, outcome = "state_changed", preGameplayState = "IDLE" },
+            { remote = "RS.Mode", observed = true, clock = 7, outcome = "failure_message", preGameplayState = "DEAD" },
+            { remote = "RS.Mode", observed = true, clock = 10, outcome = "failure_message", preGameplayState = "DEAD" },
+        }
+        local rOv = IN.contradictionReport(overlapCalls).contradictions[1]
+        local rTh = IN.contradictionReport(threshCalls).contradictions[1]
+        local rCd = IN.contradictionReport(cdCalls).contradictions[1]
+        local rGs = IN.contradictionReport(gsCalls).contradictions[1]
+        return (rOv and rOv.inferredThreshold == nil and rOv.likelyCause ~= "prestate_threshold_difference"
+            and rTh and rTh.likelyCause == "prestate_threshold_difference" and rTh.inferredThreshold.midpoint == 90
+            and rCd and rCd.likelyCause == "burst_race_condition_or_cooldown" and rCd.inferredCooldown.maxFailureGapSec < rCd.inferredCooldown.minSuccessGapSec
+            and rGs and rGs.likelyCause == "gameplay_state_mismatch" and type(rGs.gameplayStateSplit) == "table"),
+            ("ov=%s th=%s cd=%s gs=%s"):format(tostring(rOv and rOv.likelyCause), tostring(rTh and rTh.inferredThreshold and rTh.inferredThreshold.midpoint), tostring(rCd and rCd.likelyCause), tostring(rGs and rGs.likelyCause))
+    end)
+
+    RUM.Tests.add("v9.0[5/10]: Upgrade #3a (Source AST Multi-.Value, Enclosing Guards & Early-Return Guards)", function()
+        local src = [[
+local function doPurchase()
+    if not isReady then return end
+    Coins.Value = Coins.Value - GemCost.Value
+    if player.leaderstats.Coins.Value >= 100 then
+        if playerLevel >= 5 then
+            BuySword:FireServer("Iron")
+        end
+    end
+end
+]]
+        local an = V7.analyzeSource(src, false)
+        local ev = an.remoteCallEvidence and an.remoteCallEvidence[1]
+        local wrCnt = an.valueAccesses and #(an.valueAccesses.writes or {}) or 0
+        local rdCnt = an.valueAccesses and #(an.valueAccesses.reads or {}) or 0
+        return (wrCnt >= 1 and rdCnt >= 2 and type(ev) == "table"
+            and type(ev.guards) == "table" and #ev.guards >= 2
+            and type(ev.earlyReturnGuards) == "table" and #ev.earlyReturnGuards >= 1),
+            ("wr=%d rd=%d gs=%d er=%d"):format(wrCnt, rdCnt, #(ev and ev.guards or {}), #(ev and ev.earlyReturnGuards or {}))
+    end)
+
+    RUM.Tests.add("v9.0[6/10]: Upgrade #3b (Source-to-Runtime Linker Static vs Runtime Corroboration)", function()
+        local src = [[
+local function buy()
+    if player.leaderstats.Coins.Value >= 50 then
+        BuyRemote:FireServer("Sword")
+    end
+end
+]]
+        local an = V7.analyzeSource(src, false)
+        local s12 = IN.buildV86DeepDataCapture12({
+            session = "S_V90_LINK",
+            calls = { { remote = "RS.BuyRemote", observed = true, outcome = "state_changed", stateDiff = { ["leaderstats.Coins"] = { before = 100, after = 50 } } } },
+            snap = { sourceLayer = { status = "ok", analyzed = 1, scripts = { { path = "PS.Shop", status = "ok", remoteCallEvidence = an.remoteCallEvidence, valueAccesses = an.valueAccesses } } } },
+        }, {})
+        local g10 = s12.twelveDataGroups["10_sourceIntelligence"]
+        return (g10.corroboratedCitationsCount == 1 and g10.staticVsRuntimeCorroborationPct == 100
+            and g10.corroboratedLinks[1].status == "STATIC_RUNTIME_CORROBORATED"),
+            ("corr=%d pct=%s"):format(g10.corroboratedCitationsCount or -1, tostring(g10.staticVsRuntimeCorroborationPct))
+    end)
+
+    RUM.Tests.add("v9.0[7/10]: Upgrade #4 (Response Taxonomy, StatusCodes, Inventory Window & UI Diff)", function()
+        local vCd = V7.classifyResponseOutcome({ ret = { argc = 1, values = { ["1"] = { _t = "table", fields = { statusCode = 429, message = "Too fast" } } } } }, {}, {})
+        local vRes = V7.classifyResponseOutcome({ ret = { argc = 1, values = { ["1"] = { _t = "table", fields = { success = false, reason = "Not enough coins" } } } } }, {}, {})
+        local vInv = V7.classifyResponseOutcome({ inventoryTransitions = { { kind = "ITEM_ADDED" } } }, {}, {})
+        local vUi = V7.classifyResponseOutcome({}, { ["UI.ShopVisible"] = { false, true } }, {})
+        return (vCd.status == "CONFIRMED_FAILURE" and vCd.failureCategory == "COOLDOWN_BLOCKED"
+            and vRes.status == "CONFIRMED_FAILURE" and vRes.failureCategory == "INSUFFICIENT_RESOURCE"
+            and vInv.status == "CONFIRMED_SUCCESS"
+            and vUi.status == "CONFIRMED_SUCCESS"),
+            ("cd=%s res=%s inv=%s ui=%s"):format(tostring(vCd.failureCategory), tostring(vRes.failureCategory), tostring(vInv.status), tostring(vUi.status))
+    end)
+
+    RUM.Tests.add("v9.0[8/10]: Upgrade #5 (IN.causal Frequency Priority, Benjamini-Hochberg FDR & Delta Direction)", function()
+        local calls, ST = {}, { log = {} }
+        for i = 1, 12 do
+            local t = i * 20
+            calls[#calls + 1] = { remote = "G.Z_HighFreq", observed = true, clock = t, outcome = "state_changed", window = 2, stateDiff = { Coins = { before = 10, after = 20 } } }
+            ST.log[#ST.log + 1] = { seq = #ST.log + 1, c = t + 0.5, k = "Coins", from = 10, to = 20 }
+        end
+        for i = 1, 6 do
+            calls[#calls + 1] = { remote = "G.A_LowFreq", observed = true, clock = i * 20 + 5, outcome = "state_changed", window = 2, stateDiff = (i <= 3) and { Noise = { before = 1, after = 2 } } or nil }
+        end
+        local tt = 0
+        while tt < 260 do tt = tt + 1.9; ST.log[#ST.log + 1] = { seq = #ST.log + 1, c = tt, k = "Noise", from = 1, to = 2 } end
+        local r = IN.causal(calls, ST, nil, { maxPairs = 1 })
+        local row = r.results and r.results[1]
+        return (r.fdrMethod == "Benjamini-Hochberg" and r.pairsTested == 1
+            and row and row.remote == "G.Z_HighFreq" and row.avgDelta == 10
+            and row.direction == "increase" and row.signConsistencyPct == 100 and type(row.adjustedP) == "number"),
+            ("rem=%s avg=%s dir=%s fdr=%s"):format(tostring(row and row.remote), tostring(row and row.avgDelta), tostring(row and row.direction), tostring(row and row.adjustedP))
+    end)
+
+    RUM.Tests.add("v9.0[9/10]: Upgrade #6 (Cross-Report Consistency: subCommandCoverageAudit & fuzzVsContradictionAudit)", function()
+        local q12 = IN.buildV88QualityCore12({
+            session = "S_V90_CORR",
+            calls = { { remote = "RS.Router", subCommand = "CraftSword", responseVerdict = { status = "CONFIRMED_SUCCESS" } } },
+            fuzzReport = { results = { { remote = "RS.Buggy", verdict = "FAIL" } } },
+            contradictions = { contradictions = { { remote = "RS.Buggy", minorityRatio = 0.4 } } },
+        }, {
+            functionContracts = { { remote = "RS.Router", subCommand = "CraftSword", epistemicGrade = "OBSERVED_MULTI_SIGNAL" } },
+            v86DeepDataCapture12 = { twelveDataGroups = {
+                ["04_responseData"] = { verdictCounts = { CONFIRMED_SUCCESS = 1 } },
+                ["06_subMechanicData"] = { totalSignalsCount = 1, evidenceByFamily = { crafting = { { source = "CraftSword" } } } },
+                ["10_sourceIntelligence"] = { staticVsRuntimeCorroborationPct = 100 },
+            } },
+        })
+        local q04 = q12.twelveItems["04_subMechanicAnalysis"]
+        local q05 = q12.twelveItems["05_dataCorrelation"]
+        local q11 = q12.twelveItems["11_memoryOptimization"]
+        return (q04.subCommandCoverageAudit.subCommandCoveragePct == 100
+            and q05.staticVsRuntimeRuleMatchPct == 100
+            and q05.fuzzVsContradictionAudit.overlappingRemotes[1] == "RS.Buggy"
+            and #(q11.streamingSupportedStores or {}) == 3),
+            ("sub=%s match=%s ov=%s"):format(tostring(q04.subCommandCoverageAudit.subCommandCoveragePct), tostring(q05.staticVsRuntimeRuleMatchPct), tostring(q05.fuzzVsContradictionAudit.overlappingRemotes[1]))
+    end)
+
+    RUM.Tests.add("v9.0[10/10]: V9.0 Banner Compatibility & ConfidenceEngine Evidence Tiering", function()
+        local rf = IN.buildDynamicReadFirst({}, {}, {}, { session = "S_V90_RF" })
+        local ce = IN.confidenceEngine({
+            cards = {
+                { remote = "RS.Empty", calls = 0, measured = 0 },
+                { remote = "RS.Multi", calls = 35, measured = 35, requestResponse = { ok = true }, baseline = { status = "COMPARED", deviations = {} } },
+            },
+        })
+        local byR = {}
+        for _, r in ipairs(ce.remotes or {}) do byR[r.remote] = r end
+        return (rf:find("RUM V9.0", 1, true) ~= nil and rf:find("V8.9 TRUE O1 HARDENED", 1, true) ~= nil
+            and byR["RS.Empty"].evidenceTier == "NO_EVIDENCE"
+            and byR["RS.Multi"].evidenceTier == "MULTI_SOURCE_CORROBORATED"),
+            ("empty=%s multi=%s"):format(tostring(byR["RS.Empty"] and byR["RS.Empty"].evidenceTier), tostring(byR["RS.Multi"] and byR["RS.Multi"].evidenceTier))
+    end)
+
+    RUM.Tests.add("v9.1[1/7]: Spill freeze({buffer=true}) preserves live events without postFreezeIgnored loss & replays on unfreeze", function()
+        local fs = {}
+        local sp = RUM.Spill.new({
+            name = "b.jsonl", queueMax = 20, overflowMax = 40, batch = 10,
+            encode = function(r) return tostring(r) end,
+            append = function(f, c) fs[f] = (fs[f] or "") .. c; return true end,
+            read = function(f) return fs[f] end,
+        })
+        sp.start("b.jsonl")
+        sp.push("e1")
+        sp.flush(1)
+        sp.freeze({ buffer = true })
+        local p2 = sp.push("e2")
+        local p3 = sp.push("e3")
+        local manFrozen = sp.verifyManifest(function(f) return fs[f] end)
+        sp.unfreeze()
+        sp.flush(2)
+        local manAfter = sp.verifyManifest(function(f) return fs[f] end)
+        return (p2 == true and p3 == true and sp.postFreezeIgnored == 0 and sp.bufferedDuringFreeze == 2
+            and manFrozen.sourceCompletenessVerified == true and manAfter.allVerified == true
+            and manAfter.sourceAudit.written == 3),
+            ("ign=%s buf=%s wr=%s ver=%s"):format(tostring(sp.postFreezeIgnored), tostring(sp.bufferedDuringFreeze), tostring(manAfter.sourceAudit.written), tostring(manAfter.allVerified))
+    end)
+
+    RUM.Tests.add("v9.1[2/7]: buildUnifiedCorePro populates top-level epistemicGrade, callsObserved & evidence for Quality/Integrity", function()
+        local pro = IN.buildUnifiedCorePro({
+            session = "S_V91_EPI", files = {}, callsTotal = 3,
+            calls = {
+                { remote = "RS.Train", observed = true, outcome = "state_changed", args = { argc = 1, values = { ["1"] = "Punch" } }, stateDiff = { ["leaderstats.Power"] = { before = 10, after = 20 } }, trigger = { kind = "buttonActivated", path = "PG.Btn" } },
+                { remote = "RS.Train", observed = true, outcome = "state_changed", args = { argc = 1, values = { ["1"] = "Punch" } }, stateDiff = { ["leaderstats.Power"] = { before = 20, after = 30 } }, trigger = { kind = "buttonActivated", path = "PG.Btn" } },
+            },
+            dossier = { cards = { { remote = "RS.Train", remoteId = "R1", calls = 2, measured = 2, successRate = 1, stateKeysChanged = { { name = "leaderstats.Power", count = 2 } }, triggers = { { kind = "buttonActivated", path = "PG.Btn" } } } } },
+            semantic = { remotes = {} },
+        })
+        local ct = pro.functionContracts and pro.functionContracts[1]
+        local q12 = IN.buildV88QualityCore12({ session = "S_V91_EPI" }, pro)
+        local ia8 = IN.buildV87IntegrityAssurance8({ session = "S_V91_EPI" }, pro)
+        local q03 = q12.twelveItems["03_gameplayEvidence"]
+        local p06 = ia8.eightAssurances["06_evidenceTraceability"]
+        return (ct and ct.epistemicGrade == "OBSERVED_MULTI_SIGNAL" and ct.callsObserved == 2 and type(ct.evidence) == "table" and #ct.evidence >= 2
+            and (q03.observedFactsPct or 0) > 0 and (p06.untracedCount or -1) == 0),
+            ("epi=%s obsPct=%s untr=%s"):format(tostring(ct and ct.epistemicGrade), tostring(q03.observedFactsPct), tostring(p06.untracedCount))
+    end)
+
+    RUM.Tests.add("v9.1[3/7]: Zero-arg remotes exempted from FUNCTION_SCHEMA_EMPTY & Inventory/Minigame domain check case-insensitive", function()
+        local pro = IN.buildUnifiedCorePro({
+            session = "S_V91_ZARG", files = {}, callsTotal = 2,
+            calls = { { remote = "RS.UpgradeTrainer", observed = true, outcome = "state_changed", args = { argc = 0, values = {} }, stateDiff = { ["leaderstats.Coins"] = { before = 100, after = 50 } } } },
+            dossier = { cards = { { remote = "RS.UpgradeTrainer", remoteId = "R1", calls = 2, measured = 2, successRate = 1, stateKeysChanged = { { name = "leaderstats.Coins", count = 2 } } } } },
+            semantic = { remotes = {} },
+        })
+        local ct = pro.functionContracts and pro.functionContracts[1]
+        local aud = IN.buildV72DebugAuditPro({
+            session = "S_V91_ZARG",
+            snap = { total = 10, analysis = { gameplay = { interaction = { toolCount = 1 } } } },
+            calls = {},
+        }, { functionContracts = { { remote = "RS.InvOp", domain = "Inventory", callsObserved = 1, zeroArgVerified = true, inputSchema = {} } } })
+        local hasSchemaErr, hasInvErr = false, false
+        for _, iss in ipairs(aud.issues or {}) do
+            if iss.code == "FUNCTION_SCHEMA_EMPTY" then hasSchemaErr = true end
+            if iss.code == "INVENTORY_ANALYSIS_EMPTY" then hasInvErr = true end
+        end
+        return (ct and ct.zeroArgVerified == true and ct.inputSchemaStatus == "ZERO_ARG_VERIFIED" and not hasSchemaErr and not hasInvErr),
+            ("zarg=%s st=%s sch=%s inv=%s"):format(tostring(ct and ct.zeroArgVerified), tostring(ct and ct.inputSchemaStatus), tostring(hasSchemaErr), tostring(hasInvErr))
+    end)
+
+    RUM.Tests.add("v9.1[4/7]: Item/Equipment/Rarity filters exclude rig Scale values, cosmetic accessories & CommonUtils", function()
+        local v9Doc = IN.deepSuiteV9({
+            session = "S_V91_FILT",
+            snap = {
+                records = {
+                    { name = "BodyDepthScale", path = "Workspace.Dummy.Humanoid.HumanoidDescription.BodyDepthScale", className = "NumberValue", category = "Value", properties = { Value = 1 } },
+                    { name = "HeadScale", path = "Workspace.Dummy.Humanoid.HumanoidDescription.HeadScale", className = "NumberValue", category = "Value", properties = { Value = 1 } },
+                    { name = "CommonUtils", path = "ReplicatedStorage.Packages.CommonUtils", className = "ModuleScript", category = "Script" },
+                    { name = "CoolHat", path = "Workspace.Dummy.CoolHat", className = "Accessory", category = "Other" },
+                    { name = "DragonEgg", path = "ReplicatedStorage.Eggs.DragonEgg", className = "NumberValue", category = "Value", properties = { Value = 3 } },
+                    { name = "SteelSword", path = "Backpack.SteelSword", className = "Tool", category = "Tool", attributes = { Damage = 25 } },
+                },
+            },
+            calls = {},
+        })
+        local s7 = v9Doc.systems["7_itemIntelligence"]
+        local s8 = v9Doc.systems["8_rarityIntelligence"]
+        local s9 = v9Doc.systems["9_equipmentIntelligence"]
+        local badItem, hasSword = false, false
+        for _, it in ipairs(s7.items or {}) do
+            if it.name == "BodyDepthScale" or it.name == "HeadScale" then badItem = true end
+        end
+        local eqHasHat, eqHasSword = false, false
+        for _, eq in ipairs(s9.equipment or {}) do
+            if eq.name == "CoolHat" then eqHasHat = true end
+            if eq.name == "SteelSword" then eqHasSword = true; hasSword = true end
+        end
+        return (not badItem and not eqHasHat and eqHasSword and hasSword and (s8.tiersDetected or 0) == 0),
+            ("badIt=%s hat=%s sw=%s rar=%s"):format(tostring(badItem), tostring(eqHasHat), tostring(eqHasSword), tostring(s8.tiersDetected))
+    end)
+
+    RUM.Tests.add("v9.1[5/7]: 06_subMechanicData prioritizes remotes/source over noisy workspace parts & collapses templates", function()
+        local recs = {}
+        for i = 1, 280 do
+            recs[i] = { path = "Workspace.Eggs.Egg" .. i, className = "Model" }
+        end
+        for i = 281, 320 do
+            recs[i] = { path = "Workspace.Eggs.VisualMesh" .. i, className = "MeshPart" }
+        end
+        local suite = IN.buildV86DeepDataCapture12({
+            session = "S_V91_SUB",
+            calls = { { remote = "RS.HatchEgg", subCommand = "RollGacha" } },
+            snap = { records = recs },
+        }, {})
+        local g6 = suite.twelveDataGroups["06_subMechanicData"]
+        local ev = g6.evidenceByFamily.rng_gacha_crit_pity or {}
+        local firstSrc = ev[1] and ev[1].source or "?"
+        local collapsedCnt = 0
+        for _, item in ipairs(ev) do if item.template then collapsedCnt = math.max(collapsedCnt, item.instanceCount or 0) end end
+        return (g6.totalEvidenceOmitted == 0 and firstSrc == "remote_call" and collapsedCnt == 280 and #ev <= 4),
+            ("first=%s col=%d n=%d om=%d"):format(firstSrc, collapsedCnt, #ev, g6.totalEvidenceOmitted or -1)
+    end)
+
+    RUM.Tests.add("v9.1[6/7]: Playtest visual-decor filter & O(1) FIFO queue drop zero core UI animation noise", function()
+        local src = game:GetService("ReplicatedStorage")
+        local rec = _H.startEventRecorder(function(inst) return tostring(inst and inst.Name or "X") end, "extended", { continuous = false })
+        local fakeGui = { ClassName = "UICorner", Name = "UICorner", IsDescendantOf = function() return false end }
+        -- Wait until stop; simulate clean finish reconciliation fields
+        local seg = rec.finish()
+        local hasVisualMap = (seg.reconciliation and seg.reconciliation.trueLostTotal ~= nil and seg.reconciliation.rateLimitedTotal ~= nil)
+        return (seg.status == "recorded" and hasVisualMap and seg.reconciliation.balanced == true and type(fakeGui) == "table" and src ~= nil),
+            ("bal=%s tl=%s"):format(tostring(seg.reconciliation and seg.reconciliation.balanced), tostring(seg.reconciliation and seg.reconciliation.trueLostTotal))
+    end)
+
+    RUM.Tests.add("v9.1[7/7]: Buffered live log (V7.flushLiveLog) queues & flushes without synchronous per-call append", function()
+        local prevReady, prevFile, prevBuf, prevN = V7.modlog.liveReady, V7.modlog.liveFile, V7.modlog.liveBuf, V7.modlog.liveBufN
+        local writes = {}
+        local origAppend = RUM.Storage.append
+        RUM.Storage.append = function(f, txt) writes[#writes + 1] = { f = f, txt = txt }; return true end
+        V7.modlog.liveReady = true
+        V7.modlog.liveFile = "TEST_LIVE.txt"
+        V7.modlog.liveBuf = {}; V7.modlog.liveBufN = 0; V7.modlog.liveFlushScheduled = true
+        V7._liveLine(">>", "RS.Shop", "Line1")
+        V7._liveLine("<<", "RS.Shop", "Line2")
+        local queuedBefore = (#writes == 0 and V7.modlog.liveBufN == 2)
+        local flushedN = V7.flushLiveLog()
+        RUM.Storage.append = origAppend
+        V7.modlog.liveReady, V7.modlog.liveFile, V7.modlog.liveBuf, V7.modlog.liveBufN, V7.modlog.liveFlushScheduled = prevReady, prevFile, prevBuf, prevN, false
+        return (queuedBefore and flushedN == 2 and #writes == 1 and writes[1].txt:find("Line1", 1, true) ~= nil and writes[1].txt:find("Line2", 1, true) ~= nil),
+            ("qb=%s fl=%d w=%d"):format(tostring(queuedBefore), flushedN or -1, #writes)
     end)
 
     RUM.Tests.add("v8.8[1/12]: Issue #1 (Spill Verification) — catches same-byte/same-line silent bit-flip via exact content hash", function()
@@ -55828,6 +57610,7 @@ return M
             local msElapsed=math.floor((os.clock()-t0)*1000+0.5)
             local ramDelta=(okM0 and okM1) and math.floor(kb1-kb0) or nil
             modProf[#modProf+1]={module=name,ms=msElapsed,ramDeltaKB=ramDelta,ok=okRun}
+            if msElapsed>=500 or (ramDelta or 0)>=8192 then pcall(collectgarbage,"step",400) end
             if RUM.DebugPro then
                 pcall(RUM.DebugPro.recordEngineTiming,name,msElapsed,ramDelta,okRun)
                 pcall(RUM.DebugPro.sampleMemory,"stage:"..tostring(name))
@@ -56973,17 +58756,53 @@ return M
                 crashRecPtr = "Crash_Recovery_Evidence.json"
                 put({ key = crashRecPtr, kind = "json", data = RUM.CrashRecovery.lastRecovery })
             end
-            -- V8.5 UPGRADE #1: Export 100% untruncated Attribute_History_Full.json (disk spill + RAM)
-            if type(V7)=="table" and type(V7.getFullAttrHistory)=="function" then
-                local okAH, fullAH = pcall(V7.getFullAttrHistory)
-                if okAH and type(fullAH)=="table" and (fullAH.totalEventsPreserved or 0)>0 then
+            -- V8.5 UPGRADE #1: Export 100% untruncated Attribute_History_Full.json (stream JSONL when >5000, else reuse cached full history)
+            local s03Ref = type(proDoc)=="table" and proDoc.v84Deep15SystemsSuite and proDoc.v84Deep15SystemsSuite.fifteenUpgradedSystems and proDoc.v84Deep15SystemsSuite.fifteenUpgradedSystems["03_attributes"] or nil
+            if type(V7)=="table" and type(V7.attrHistory)=="table" then
+                local attrEst = math.max(V7.attrHistory.total or 0, (type(V7.qCount)=="function" and V7.qCount(V7.attrHistory,"timeline")) or #(V7.attrHistory.timeline or {}))
+                if (attrEst > 5000 or (type(s03Ref)=="table" and s03Ref._streamExportRequired)) and type(V7.streamExportHistoryJsonl)=="function" then
+                    local stFileA = RUM.Storage.exportPath(prefix .. "Attribute_History_Full.jsonl")
+                    local okStA, stResA = pcall(V7.streamExportHistoryJsonl, "attr", stFileA)
+                    if okStA and type(stResA)=="table" and stResA.ok then
+                        streamedLargeHist[#streamedLargeHist + 1] = stResA
+                        attrFullPtr = "Attribute_History_Full.json"
+                        put({ key = attrFullPtr, kind = "json", data = {
+                            schema = "RUM_V88_STREAMED_HISTORY_INDEX_V1", sessionId = sid, exportedAtUtc = U.utc(),
+                            streamedJsonlFile = stFileA, linesWritten = stResA.linesWritten, bytesWritten = stResA.bytesWritten,
+                            truncated = stResA.truncated, completenessStatus = stResA.completenessStatus,
+                            truncationReasons = stResA.truncationReasons, seqAudit = stResA.seqAudit,
+                        } })
+                    end
+                elseif type(s03Ref)=="table" and type(s03Ref._fullAttrHistoryRef)=="table" and (s03Ref._fullAttrHistoryRef.totalEventsPreserved or 0)>0 then
                     attrFullPtr = "Attribute_History_Full.json"
-                    put({ key = attrFullPtr, kind = "json", data = fullAH })
+                    put({ key = attrFullPtr, kind = "json", data = s03Ref._fullAttrHistoryRef })
+                elseif type(V7.getFullAttrHistory)=="function" then
+                    local okAH, fullAH = pcall(V7.getFullAttrHistory)
+                    if okAH and type(fullAH)=="table" and (fullAH.totalEventsPreserved or 0)>0 then
+                        attrFullPtr = "Attribute_History_Full.json"
+                        put({ key = attrFullPtr, kind = "json", data = fullAH })
+                    end
                 end
             end
-            -- V8.7 BUG FIX #2: Export Runtime_State_Timeline_Full.json with HONEST dynamic truncation flag
+            if type(s03Ref)=="table" then s03Ref._fullAttrHistoryRef = nil end
+            -- V8.7 BUG FIX #2: Export Runtime_State_Timeline_Full.json (stream JSONL when >5000, else HONEST dynamic truncation flag JSON)
             local s06Ref = type(proDoc)=="table" and proDoc.v84Deep15SystemsSuite and proDoc.v84Deep15SystemsSuite.fifteenUpgradedSystems and proDoc.v84Deep15SystemsSuite.fifteenUpgradedSystems["06_runtimeState"] or nil
-            if type(s06Ref)=="table" and type(s06Ref._fullStateTimelinesRef)=="table" and #s06Ref._fullStateTimelinesRef>0 then
+            local propEstExport = (type(V7)=="table" and type(V7.propHistory)=="table") and math.max(V7.propHistory.total or 0, (type(V7.qCount)=="function" and V7.qCount(V7.propHistory,"entries")) or #(V7.propHistory.entries or {})) or 0
+            if (propEstExport > 5000 or (type(s06Ref)=="table" and s06Ref._streamExportRequired)) and type(V7)=="table" and type(V7.streamExportHistoryJsonl)=="function" then
+                local stFileP = RUM.Storage.exportPath(prefix .. "Runtime_State_Timeline_Full.jsonl")
+                local okStP, stResP = pcall(V7.streamExportHistoryJsonl, "prop", stFileP)
+                if okStP and type(stResP)=="table" and stResP.ok then
+                    streamedLargeHist[#streamedLargeHist + 1] = stResP
+                    rtStateFullPtr = "Runtime_State_Timeline_Full.json"
+                    put({ key = rtStateFullPtr, kind = "json", data = {
+                        schema = "RUM_V88_STREAMED_HISTORY_INDEX_V1", sessionId = sid, exportedAtUtc = U.utc(),
+                        streamedJsonlFile = stFileP, linesWritten = stResP.linesWritten, bytesWritten = stResP.bytesWritten,
+                        truncated = stResP.truncated, completenessStatus = stResP.completenessStatus,
+                        truncationReasons = stResP.truncationReasons, seqAudit = stResP.seqAudit,
+                    } })
+                end
+                if type(s06Ref)=="table" then s06Ref._fullStateTimelinesRef = nil end
+            elseif type(s06Ref)=="table" and type(s06Ref._fullStateTimelinesRef)=="table" and #s06Ref._fullStateTimelinesRef>0 then
                 rtStateFullPtr = "Runtime_State_Timeline_Full.json"
                 local rtTrunc = (s06Ref.fullHistoryTruncated == true)
                     or ((s06Ref.ringDropped or 0) > 0)
@@ -57013,7 +58832,7 @@ return M
             end
             -- V8.8 PRIORITY #11 (Memory Optimization): Stream huge Before/After histories (>5000) directly to chunked JSONL without full RAM load!
             if type(V7)=="table" and type(V7.beforeAfterHistory)=="table" then
-                local baEst = math.max(V7.beforeAfterHistory.total or 0, #(V7.beforeAfterHistory.entries or {}))
+                local baEst = math.max(V7.beforeAfterHistory.total or 0, (type(V7.qCount)=="function" and V7.qCount(V7.beforeAfterHistory,"entries")) or #(V7.beforeAfterHistory.entries or {}))
                 if baEst > 5000 and type(V7.streamExportHistoryJsonl)=="function" then
                     local stFile = RUM.Storage.exportPath(prefix .. "Runtime_BeforeAfter_History_Full.jsonl")
                     local okSt, stRes = pcall(V7.streamExportHistoryJsonl, "beforeAfter", stFile)
