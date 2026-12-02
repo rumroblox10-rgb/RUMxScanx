@@ -39,7 +39,7 @@ end
 --   Tests   : bo kiem thu hoi quy chay-tai-runtime. Chua bam chay = chua co ket qua; khong tu bao PASS.
 -- =====================================================================
 local RUM=(function()
-local C={VERSION="9.14-full-source-fixed"}
+local C={VERSION="9.15-delta-fixed"}
 local HttpService=game:GetService("HttpService")
 local PLACE=tostring(game.PlaceId)
 C.PLACE=PLACE
@@ -3321,7 +3321,7 @@ local brand=create("Frame",header,{Position=UDim2.fromOffset(16,15),Size=UDim2.f
 corner(brand,9)
 textLabel(brand,"R",UDim2.fromScale(0,0),UDim2.fromScale(1,1),{TextSize=20,Font=Enum.Font.GothamBold,TextXAlignment=Enum.TextXAlignment.Center})
 textLabel(header,"RUM / Gameplay Scanner",UDim2.fromOffset(60,11),UDim2.new(1,-260,0,25),{Font=Enum.Font.GothamBold,TextSize=19})
-textLabel(header,"RUM V9.14 FULL SOURCE FIXED · Cumulative 03b_SOURCE_CODE · Auto-Unfreeze Spill · No _R001 Bloat",UDim2.fromOffset(61,35),UDim2.new(1,-260,0,17),{TextSize=11,TextColor3=PALETTE.muted})
+textLabel(header,"RUM V9.15 DELTA FIXED · Luau Vararg Fixed · 03b_SOURCE_CODE · Auto-Unfreeze Spill",UDim2.fromOffset(61,35),UDim2.new(1,-260,0,17),{TextSize=11,TextColor3=PALETTE.muted})
 local closeBtn=button(header,"×",UDim2.new(1,-46,0,16),UDim2.fromOffset(30,30),PALETTE.subpanel)
 closeBtn.TextSize=20
 local scanPanel=create("Frame",main,{Position=UDim2.fromOffset(16,64),Size=UDim2.new(1,-32,0,64),BackgroundColor3=PALETTE.panel,BorderSizePixel=0})
@@ -39432,7 +39432,7 @@ do
         local v73s = type(proDoc.v73DeepInspectionSuite) == "table" and proDoc.v73DeepInspectionSuite or {}
         local t10 = type(v73s.tenDeepGameDataBranches) == "table" and v73s.tenDeepGameDataBranches or {}
         local rf = {
-            "# RUM V9.14 FULL SOURCE FIXED (Cumulative 03b_SOURCE_CODE + Single Hook Spine + Synced Quality V3) - AI ENTRY BRIEFING",
+            "# RUM V9.15 DELTA FIXED (Luau Compile Fixed + Cumulative 03b_SOURCE_CODE + Single Hook Spine + Synced Quality V3) - AI ENTRY BRIEFING",
             "",
             "## 1. TOM TAT NHANH PHIEN QUET (LIVE SESSION SNAPSHOT)",
             ("- **PlaceId / PlaceVersion:** `%s` / `v%s` | **Session:** `%s`"):format(tostring(game.PlaceId), tostring((kg70.currentPlaceVersion and kg70.currentPlaceVersion ~= 0) and kg70.currentPlaceVersion or ((ctx.placeVersion and ctx.placeVersion ~= 0) and ctx.placeVersion or ((pcall(function() return game.PlaceVersion end) and game.PlaceVersion) or 0))), tostring(ctx.session or RUM.Storage.sessionId or "S0")),
@@ -65972,8 +65972,8 @@ do
 
             recording = true
             local createdEntry = nil
+            local rawArgs = table.pack(...)
             local ok = pcall(function()
-                local rawArgs = table.pack(...)
                 local debugId = getDebugId(remote)
                 local now = os.clock()
 
@@ -67384,7 +67384,7 @@ do
             end
         end)
 
-        print("[RUM] Unified Synergy V9.13 loaded (hookMode=" .. tostring(SSB.hookMode or "standby") .. ")")
+        print("[RUM] Unified Synergy V9.15 Delta-Fixed loaded (hookMode=" .. tostring(SSB.hookMode or "standby") .. ")")
         print("[RUM]   API: RUM.Serializer | RUM.Synergy.getArchitectureMap() | RUM.exportFullBundle()")
         print("[RUM]   API: RUM.SimpleSpyBridge.{start,stop,clearLogs,getLogs,getScript,copyScript,getSummary,exportLog}")
         print("[RUM]   API: RUM.SOS.exportSeeds() | RUM.PreconditionLearner.exportForAI() | RUM.GlossaryBuilder.build() | RUM.FeatureMapBuilder.build()")
