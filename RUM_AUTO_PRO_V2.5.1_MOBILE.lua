@@ -1,5 +1,5 @@
 -- =====================================================================
--- RUM AUTO PRO V2.5.1 MOBILE (COMPACT RESPONSIVE HUD + UISCALE + COLLAPSIBLE LOG + FULL V2.5 ENGINE)
+-- RUM AUTO PRO V2.5.2 MOBILE (FIX FATAL LUAU VARARG COMPILE ERROR + SAFE UI PARENT + MOBILE HUD)
 -- Chuyen dung cho Delta / Executor -> Xuat Folder chuan hoa nen ZIP gui AI viet Auto / Kaitun
 --
 -- NANG CAP V2.5 (2 UU TIEN CHINH + BANG CHUNG 5 TRU COT):
@@ -173,7 +173,7 @@ do
 end
 
 local AP = {
-    VERSION = "2.5.1-mobile-compact-hud",
+    VERSION = "2.5.2-mobile-vararg-fix",
     PLACE_ID = game.PlaceId,
     PLACE_VERSION = (function() local ok, v = pcall(function() return game.PlaceVersion end); return ok and tonumber(v) or 0 end)(),
     SESSION_ID = ("AP25_%d_%04d"):format(os.time(), math.random(0, 9999)),
@@ -2038,10 +2038,10 @@ local function recordOutgoing(method, via, remote, ...)
 
     spyRecording = true
     local tHook0 = os.clock()
+    local rawArgs = table.pack(...)
     local created = nil
     local ok = pcall(function()
         local now = os.clock()
-        local rawArgs = table.pack(...)
         local clonedArgs = { n = rawArgs.n }
         for i = 1, math.min(rawArgs.n, 16) do clonedArgs[i] = SER.deepCloneSafe(rawArgs[i]) end
         local cPath = U.safePath(remote)
@@ -6649,7 +6649,29 @@ local function mk(cls, parent, props) local o = Instance.new(cls); for k, v in p
 local BASE_W, FULL_H, COMPACT_H = 416, 304, 188
 local logExpanded = true
 
-local sg = mk("ScreenGui", uiContainer, { Name = "RUM_AutoPro_V2_5_M_UI", ResetOnSpawn = false, DisplayOrder = 1002, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, IgnoreGuiInset = false })
+local sg = Instance.new("ScreenGui")
+sg.Name = "RUM_AutoPro_V2_5_M_UI"
+sg.ResetOnSpawn = false
+sg.DisplayOrder = 1002
+sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+sg.IgnoreGuiInset = false
+do
+    local mounted = false
+    local candidates = { { uiContainer, uiContainerKind } }
+    pcall(function()
+        local cg = game:GetService("CoreGui")
+        if cg and cg ~= uiContainer then candidates[#candidates + 1] = { cg, "CoreGui" } end
+    end)
+    if playerGui ~= uiContainer then candidates[#candidates + 1] = { playerGui, "PlayerGui" } end
+    for _, cand in ipairs(candidates) do
+        local okM = pcall(function() sg.Parent = cand[1] end)
+        if okM and sg.Parent == cand[1] then
+            uiContainer = cand[1]; uiContainerKind = cand[2]; AP.UI_CONTAINER_KIND = cand[2]
+            mounted = true; break
+        end
+    end
+    if not mounted then warn("[RUM AutoPro V2.5.2] Khong the gan ScreenGui vao bat ky container nao.") end
+end
 AP.uiRoot = sg
 
 local main = mk("Frame", sg, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(BASE_W, FULL_H), BackgroundColor3 = PAL.bg, BorderSizePixel = 0, Active = true, ClipsDescendants = true })
@@ -7010,7 +7032,12 @@ task.spawn(function()
     end
 end)
 
-SPY.start()
-AP.setRunState("NO_SAMPLES", "IDLE", "San sang V2.5 Mobile. Bam '1. GHI REC' roi '-' de choi.")
-logMsg("INFO", ("RUM AutoPro V2.5 Mobile san sang! UI=%s | Exec=%s | Dir=%s"):format(
+local okSpy, errSpy = pcall(SPY.start)
+if not okSpy then
+    AP.setRunState("ERROR", "BOOT", "SPY.start loi: " .. tostring(errSpy))
+    logMsg("ERROR", "SPY.start loi: " .. tostring(errSpy))
+else
+    AP.setRunState("NO_SAMPLES", "IDLE", "San sang V2.5.2 Mobile. Bam '1. GHI REC' roi '-' de choi.")
+end
+logMsg("INFO", ("RUM AutoPro V2.5.2 Mobile san sang! UI=%s | Exec=%s | Dir=%s"):format(
     tostring(AP.UI_CONTAINER_KIND), tostring(AP.executorCaps and AP.executorCaps.executor or "?"), tostring(FS.ensureDir())))
